@@ -4,10 +4,12 @@
  */
 export type EmailConfig = {
   apiKey?: string;
-  /** Remitente verificado, p. ej. `Juntoss <hola@juntoss.app>`. */
+  /** Remitente verificado, p. ej. `Juntos <hola@juntoss.app>`. */
   from?: string;
   /** Base para los enlaces profundos que abren la app. */
   appUrl?: string;
+  /** URL pública de esta API, de donde los correos cargan el logo. */
+  assetBaseUrl?: string;
 };
 
 export type EmailMessage = {

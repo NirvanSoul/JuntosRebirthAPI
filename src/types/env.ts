@@ -6,7 +6,7 @@ export type Bindings = {
   GOOGLE_CLIENT_SECRET: string;
   /** Backend-only Resend credential; configure as a Worker secret in production. */
   RESEND_API_KEY?: string;
-  /** Verified sender, e.g. `Juntoss <hola@juntoss.app>`. Falls back to Resend's sandbox. */
+  /** Verified sender, e.g. `Juntos <hola@juntoss.app>`. Falls back to Resend's sandbox. */
   RESEND_FROM?: string;
   /** Deep-link base used in emails, e.g. `juntoss://`. */
   APP_URL?: string;

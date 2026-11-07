@@ -1,3 +1,4 @@
+import { emailColors, escapeHtml, renderEmail } from "./layout";
 import { sendEmail, type EmailConfig, type EmailResult, type EmailSender } from "./provider";
 
 export { verifyEmailConfig } from "./provider";
@@ -19,16 +20,34 @@ export async function sendSpaceInvitation(
   const link = invitationLink(config, invitation.token);
   const space = invitation.spaceName ?? "un espacio";
 
+  const footer = "Si no esperabas esta invitación, puedes ignorar este mensaje.";
+  const subject = "Te invitaron a un espacio de Juntos";
+  // Gmail quita el href de los esquemas propios (`juntoss://`): solo se pinta
+  // botón para enlaces web; si no, el enlace va como texto copiable.
+  const linkHtml = link.startsWith("https://")
+    ? `<a href="${escapeHtml(link)}" style="display:inline-block;padding:12px 24px;border-radius:12px;background-color:${emailColors.PURPLE};color:#ffffff;font-weight:600;text-decoration:none">Aceptar invitación</a>`
+    : `<span style="word-break:break-all;color:${emailColors.PURPLE}">${escapeHtml(link)}</span>`;
+
   return send(config, {
     to: invitation.to,
-    subject: "Te invitaron a un espacio de Juntoss",
+    subject,
     text: [
-      `Te invitaron a ${space} en Juntoss.`,
+      `Te invitaron a ${space} en Juntos.`,
       "",
       `Abre este enlace para aceptar la invitación: ${link}`,
       "",
-      "Si no esperabas esta invitación, puedes ignorar este mensaje.",
+      footer,
     ].join("\n"),
+    html: renderEmail(config, {
+      title: subject,
+      preheader: `Te invitaron a ${space} en Juntos.`,
+      body: [
+        `<p style="margin:0 0 16px">Te invitaron a <strong>${escapeHtml(space)}</strong> en Juntos.</p>`,
+        `<p style="margin:0 0 8px">Abre este enlace desde tu teléfono para aceptar la invitación:</p>`,
+        `<p style="margin:0 0 16px">${linkHtml}</p>`,
+      ].join(""),
+      footer,
+    }),
   });
 }
 
@@ -38,14 +57,16 @@ export async function sendSpaceInvitation(
  * ofrece como autocompletado «Desde Mail») sin salir de la app.
  */
 function otpMessage(
+  config: EmailConfig,
   to: string,
   otp: string,
   copy: { subject: string; intro: string; footer?: string },
 ) {
   const footer = copy.footer ?? "Si no lo pediste tú, ignora este mensaje.";
+  const subject = `${otp} ${copy.subject}`;
   return {
     to,
-    subject: `${otp} ${copy.subject}`,
+    subject,
     text: [
       `${copy.intro}: ${otp}`,
       "",
@@ -53,14 +74,16 @@ function otpMessage(
       "",
       footer,
     ].join("\n"),
-    html: [
-      `<div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;max-width:420px;margin:0 auto;padding:24px;color:#1a1a1a">`,
-      `<p style="margin:0 0 16px;font-size:16px">${copy.intro}:</p>`,
-      `<p style="margin:0 0 16px;font-size:32px;font-weight:700;letter-spacing:6px">${otp}</p>`,
-      `<p style="margin:0 0 24px;font-size:14px;color:#555">Caduca en 10 minutos.</p>`,
-      `<p style="margin:0;font-size:12px;color:#888">${footer}</p>`,
-      `</div>`,
-    ].join(""),
+    html: renderEmail(config, {
+      title: subject,
+      preheader: `${copy.intro}: ${otp}. Caduca en 10 minutos.`,
+      body: [
+        `<p style="margin:0 0 16px">${escapeHtml(copy.intro)}:</p>`,
+        `<p style="margin:0 0 16px;font-size:32px;line-height:40px;font-weight:700;letter-spacing:6px;color:${emailColors.PURPLE}">${escapeHtml(otp)}</p>`,
+        `<p style="margin:0 0 8px;font-size:14px;color:#6b6980">Caduca en 10 minutos.</p>`,
+      ].join(""),
+      footer,
+    }),
   };
 }
 
@@ -71,9 +94,9 @@ export async function sendVerificationOtp(
 ): Promise<EmailResult> {
   return send(
     config,
-    otpMessage(input.to, input.otp, {
-      subject: "es tu código para confirmar tu correo en Juntoss",
-      intro: "Tu código de verificación de Juntoss es",
+    otpMessage(config, input.to, input.otp, {
+      subject: "es tu código para confirmar tu correo en Juntos",
+      intro: "Tu código de verificación de Juntos es",
     }),
   );
 }
@@ -85,9 +108,9 @@ export async function sendPasswordResetOtp(
 ): Promise<EmailResult> {
   return send(
     config,
-    otpMessage(input.to, input.otp, {
-      subject: "es tu código para restablecer tu contraseña de Juntoss",
-      intro: "Tu código para restablecer la contraseña de Juntoss es",
+    otpMessage(config, input.to, input.otp, {
+      subject: "es tu código para restablecer tu contraseña de Juntos",
+      intro: "Tu código para restablecer la contraseña de Juntos es",
       footer: "Si no pediste este cambio, ignora este mensaje: tu contraseña sigue intacta.",
     }),
   );
@@ -100,9 +123,9 @@ export async function sendSignInOtp(
 ): Promise<EmailResult> {
   return send(
     config,
-    otpMessage(input.to, input.otp, {
-      subject: "es tu código de acceso a Juntoss",
-      intro: "Tu código de acceso a Juntoss es",
+    otpMessage(config, input.to, input.otp, {
+      subject: "es tu código de acceso a Juntos",
+      intro: "Tu código de acceso a Juntos es",
     }),
   );
 }

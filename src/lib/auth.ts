@@ -88,6 +88,7 @@ function buildAuth(env: Bindings) {
     apiKey: env.RESEND_API_KEY,
     from: env.RESEND_FROM,
     appUrl: env.APP_URL,
+    assetBaseUrl: env.BETTER_AUTH_URL,
   };
 
   return betterAuth({

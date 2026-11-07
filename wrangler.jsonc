@@ -21,7 +21,7 @@
   ],
   "vars": {
     "BETTER_AUTH_URL": "https://api.aoraestudio.com",
-    "RESEND_FROM": "Juntoss <no-reply@aoraestudio.com>",
+    "RESEND_FROM": "Juntos <no-reply@aoraestudio.com>",
     "APP_URL": "juntoss://",
     "ENVIRONMENT": "production",
     // Supabase de Kuanto: fuente de `daily_rates` (BCV + USDT). La clave es la

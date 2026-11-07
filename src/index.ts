@@ -6,6 +6,7 @@ import { errorResponse } from "./lib/http";
 import { normalizeAuthErrorResponse } from "./lib/auth-errors";
 import { reportConfigOnce } from "./lib/config";
 import { healthRoute } from "./routes/health";
+import { emailAssetsRoute } from "./routes/email-assets";
 import { ratesRoute } from "./routes/rates";
 import { exchangeRoute } from "./routes/exchange";
 import { exchangeRatesRoute } from "./routes/exchange-rates";
@@ -68,6 +69,7 @@ app.notFound((c) => errorResponse(c, "NOT_FOUND"));
 // handler ya no lo alcanza.
 app.use("/health/config", requireAuth);
 app.route("/", healthRoute);
+app.route("/", emailAssetsRoute);
 // El orden importa: la vista previa de una invitación es pública (se abre
 // desde el enlace del correo, sin sesión) y solo se libra de `requireAuth`
 // porque se registra antes. Mover esta línea por debajo la rompe en silencio.
