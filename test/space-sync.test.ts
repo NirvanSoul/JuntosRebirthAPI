@@ -907,6 +907,7 @@ describe("space bulk sync", () => {
       categoryCount: 2,
       moneyAccountCount: 0,
       recurringSeriesCount: 0,
+      savingsGoalCount: 0,
       transactionCount: 0,
     });
   });

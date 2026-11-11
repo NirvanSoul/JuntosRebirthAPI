@@ -19,6 +19,8 @@ type SnapshotEnv = { Bindings: Bindings; Variables: AuthVariables };
 type SpaceEnv = { Bindings: Bindings; Variables: AuthVariables & SpaceAccessVariables };
 
 const COLLECTIONS = ["categories", "moneyAccounts", "recurringSeries", "transactions"] as const;
+/** Colecciones que una app anterior puede no enviar; si vienen, deben ser arrays. */
+const OPTIONAL_COLLECTIONS = ["savingsGoals"] as const;
 
 const CLIENT_ERRORS: Record<string, ErrorCode> = {
   INVALID_PAYLOAD: "INVALID_REQUEST",
@@ -109,11 +111,12 @@ export function createSpaceSyncRoute(
 
   route.post("/", async (c) => {
     const requestId = safeRequestId(c.req.header("x-request-id") ?? c.req.header("cf-ray"));
-    const body = await parseBody(c.req.raw, ["installationId", ...COLLECTIONS]);
+    const body = await parseBody(c.req.raw, ["installationId", ...COLLECTIONS, ...OPTIONAL_COLLECTIONS]);
     if (
       !body ||
       typeof body.installationId !== "string" ||
-      COLLECTIONS.some((key) => !Array.isArray(body[key]))
+      COLLECTIONS.some((key) => !Array.isArray(body[key])) ||
+      OPTIONAL_COLLECTIONS.some((key) => body[key] !== undefined && !Array.isArray(body[key]))
     ) {
       console.error(JSON.stringify({
         event: "sync_validation_failure",

@@ -78,6 +78,7 @@ describe("account delta changes", () => {
       categories: [],
       moneyAccounts: [],
       recurringSeries: [],
+      savingsGoals: [],
       transactions: [],
     });
   });
@@ -94,7 +95,9 @@ describe("account delta changes", () => {
       [],
       // 4: transactions (empty)
       [],
-      // 5: budgets (for changed cat-1)
+      // 5: savingsGoals (changed, archived: propaga el borrado)
+      [{ id: "goal-1", spaceId: "space-1", name: "Viaje", icon: "airplane", colorToken: "sky", targetAmountMinor: 150000n, currency: "EUR", targetDate: "2027-06-01", status: "active", createdBy: "user-1", isArchived: true, createdAt: NOW, updatedAt: NOW, archivedAt: NOW }],
+      // 6: budgets (for changed cat-1)
       [{ categoryId: "cat-1", currency: "EUR", budgetAmountMinor: 50000n, period: "month", intervalDays: null, anchorOn: null, overrides: [], history: [] }],
     ]);
 
@@ -108,6 +111,9 @@ describe("account delta changes", () => {
     expect(changes.moneyAccounts).toEqual([]);
     expect(changes.recurringSeries).toEqual([]);
     expect(changes.transactions).toEqual([]);
+    expect(changes.savingsGoals).toEqual([
+      expect.objectContaining({ id: "goal-1", targetAmountMinor: "150000", isArchived: true, targetDate: "2027-06-01" }),
+    ]);
     expect((changes as any).members).toBeUndefined();
   });
 });

@@ -1,7 +1,7 @@
 import { eq, getTableColumns, getTableName, sql, type SQL } from "drizzle-orm";
 import type { PgColumn, PgTable } from "drizzle-orm/pg-core";
 import type { Database } from "./client";
-import { categories, moneyAccounts, recurringTransactionSeries, transactions } from "./schema";
+import { categories, moneyAccounts, recurringTransactionSeries, savingsGoals, transactions } from "./schema";
 
 /**
  * Escrituras de entidades sincronizadas (padre con versión `updated_at` e
@@ -12,6 +12,7 @@ export type VersionedTable =
   | typeof categories
   | typeof moneyAccounts
   | typeof recurringTransactionSeries
+  | typeof savingsGoals
   | typeof transactions;
 
 const SPACE_LOCK_PREFIX = "juntos.space-sync:";

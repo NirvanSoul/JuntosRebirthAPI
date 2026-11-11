@@ -205,6 +205,11 @@ export async function deleteAccountData(db: Database, userId: string): Promise<v
       WHERE created_by = ${userId}
         AND space_id NOT IN (SELECT space_id FROM abandoned)
       RETURNING id
+    ), anonymized_savings_goals AS (
+      UPDATE savings_goals SET created_by = NULL, updated_at = now()
+      WHERE created_by = ${userId}
+        AND space_id NOT IN (SELECT space_id FROM abandoned)
+      RETURNING id
     ), anonymized_transactions AS (
       UPDATE transactions SET created_by = NULL, updated_at = now()
       WHERE created_by = ${userId}

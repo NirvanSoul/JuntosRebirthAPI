@@ -260,6 +260,13 @@
       "when": 1788382800000,
       "tag": "0036_transaction_occurred_time",
       "breakpoints": true
+    },
+    {
+      "idx": 37,
+      "version": "7",
+      "when": 1788386400000,
+      "tag": "0037_savings_goals",
+      "breakpoints": true
     }
   ]
 }

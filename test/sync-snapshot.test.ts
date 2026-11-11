@@ -68,6 +68,7 @@ describe("account snapshot", () => {
       categories: [],
       moneyAccounts: [],
       recurringSeries: [],
+      savingsGoals: [],
       transactions: [],
     });
   });
@@ -95,6 +96,7 @@ describe("account snapshot", () => {
       [{ id: "ser-1", spaceId: "space-1", amountMinor: 900n, createdBy: "user-author-ser" }],
       [{ id: "tx-1", spaceId: "space-1", amountMinor: 1250n, accountingAmountMinorUsd: 2500n, currency: "VES", note: "Con Ana", createdBy: "user-author-tx", recurrence: "custom", recurrenceGroupId: "group-9" }],
       [{ transactionId: "tx-1", rateSource: "BCV", displayCurrency: "USD", referenceAsset: "USD", rate: "50.0000000000", convertedAmountMinor: 2500n, observedAt: NOW }],
+      [{ id: "goal-1", spaceId: "space-1", name: "Viaje", icon: "airplane", colorToken: "sky", targetAmountMinor: 150000n, currency: "EUR", targetDate: null, status: "active", createdBy: "user-1", isArchived: false, createdAt: NOW, updatedAt: NOW, archivedAt: null }],
     ]);
 
     const snapshot = await buildSnapshot(db, "user-1");
@@ -144,6 +146,10 @@ describe("account snapshot", () => {
       recurrence: "custom",
       recurrenceGroupId: "group-9",
     });
+    // Importe objetivo como string de entero, nunca float.
+    expect(snapshot.savingsGoals).toEqual([
+      expect.objectContaining({ id: "goal-1", targetAmountMinor: "150000", targetDate: null, status: "active" }),
+    ]);
     expect(snapshot.transactions[0]?.exchangeSnapshot).toMatchObject({
       rates: { BCV: { convertedAmountMinor: "2500", convertedCurrency: "USD" } },
     });

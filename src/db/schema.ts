@@ -737,6 +737,56 @@ export const recurringTransactionSeries = pgTable(
   ],
 );
 
+/**
+ * Meta de ahorro de un espacio (migración 0037). El progreso no se guarda: la
+ * app lo calcula desde los movimientos vivos con `savingsGoalId`. Las
+ * aportaciones son gastos y los retiros ingresos de la categoría
+ * `templateKey: 'savings-goal'`. `isArchived` es el tombstone de "eliminar".
+ */
+export const savingsGoals = pgTable(
+  "savings_goals",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    spaceId: uuid("space_id")
+      .notNull()
+      .references(() => spaces.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    icon: text("icon").notNull(),
+    colorToken: text("color_token").notNull(),
+    targetAmountMinor: bigint("target_amount_minor", { mode: "bigint" }).notNull(),
+    currency: varchar("currency", { length: 3 }).notNull(),
+    targetDate: date("target_date"),
+    status: text("status").$type<"active" | "completed" | "cancelled">().default("active").notNull(),
+    createdBy: text("created_by").references(() => user.id, {
+      onDelete: "set null",
+    }),
+    sourceInstallationId: text("source_installation_id"),
+    sourceLocalId: text("source_local_id"),
+    isArchived: boolean("is_archived").default(false).notNull(),
+    archivedAt: timestamp("archived_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .defaultNow()
+      .$onUpdate(() => /* @__PURE__ */ new Date())
+      .notNull(),
+    // Reloj del servidor, mantenido por el trigger de la 0027.
+    serverUpdatedAt: timestamp("server_updated_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+  },
+  (table) => [
+    check("savings_goals_target_amount_minor_positive", sql`${table.targetAmountMinor} > 0`),
+    check("savings_goals_status_valid", sql`${table.status} IN ('active', 'completed', 'cancelled')`),
+    index("savings_goals_space_server_updated_idx").on(table.spaceId, table.serverUpdatedAt),
+    index("savings_goals_space_created_idx").on(table.spaceId, table.createdAt),
+    uniqueIndex("savings_goals_source_local_idx")
+      .on(table.spaceId, table.sourceInstallationId, table.sourceLocalId)
+      .where(sql`${table.sourceLocalId} IS NOT NULL`),
+  ],
+);
+
 export const transactions = pgTable(
   "transactions",
   {
@@ -763,6 +813,10 @@ export const transactions = pgTable(
     occurredOn: date("occurred_on").notNull(),
     // Hora de reloj local `HH:mm` (sin zona), como `occurredOn`. Informativa.
     occurredTime: varchar("occurred_time", { length: 5 }),
+    // Meta de ahorro a la que aporta (gasto) o de la que retira (ingreso).
+    savingsGoalId: uuid("savings_goal_id").references(() => savingsGoals.id, {
+      onDelete: "set null",
+    }),
     note: text("note"),
     // El SQLite local modela las recurrencias personalizadas como N movimientos
     // que comparten `recurrence_group_id`, sin serie. Sin estas dos columnas la
@@ -798,6 +852,7 @@ export const transactions = pgTable(
     ),
     index("transactions_space_occurred_on_idx").on(table.spaceId, table.occurredOn),
     index("transactions_space_server_updated_idx").on(table.spaceId, table.serverUpdatedAt),
+    index("transactions_savings_goal_idx").on(table.savingsGoalId),
     index("transactions_category_occurred_on_idx").on(
       table.categoryId,
       table.occurredOn,

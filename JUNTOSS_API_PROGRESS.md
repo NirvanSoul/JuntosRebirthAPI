@@ -309,3 +309,9 @@ el voto anterior en vez del recién escrito. Los tres están corregidos y cubier
 
 - **Migración 0027 (`0027_server_updated_at.sql`)**: Columna `server_updated_at` (con triggers `touch_server_updated_at` e índices) en `spaces`, `categories`, `money_accounts`, `recurring_transaction_series` y `transactions`.
 - **Ruta `GET /v1/sync/changes?since=<ISO>`**: Lee los cambios en colecciones secundarias ocurridos tras el timestamp (con solapamiento de seguridad de 60s). Devuelve `spaces` siempre completo para evaluar consistencia de catálogo/contexto y `serverTime` de base de datos para avanzar el cursor local.
+
+## Metas de ahorro sincronizadas (Migración 0037)
+
+- **Migración 0037 (`0037_savings_goals.sql`)**: tabla `savings_goals` (con el trigger `touch_server_updated_at`) y `transactions.savings_goal_id` (FK `ON DELETE SET NULL`). `/health/db` exige ambas.
+- **Sync**: colección opcional `savingsGoals` en `POST /v1/spaces/:spaceId/sync` (LWW, conflictos y VE como el resto) y `savingsGoalId` en cada movimiento (ausente conserva, `null` quita, referencia inválida → `null`). Snapshot y delta devuelven `savingsGoals` (también archivadas) y `savingsGoalId`.
+- El progreso no se guarda en el servidor. Contrato completo: `SAVINGS_GOALS_SYNC_2026-11-11.md`.

@@ -8,6 +8,7 @@ import {
   moneyAccountBalances,
   moneyAccounts,
   recurringTransactionSeries,
+  savingsGoals,
   spaceMembers,
   spaces,
   transactionReferenceRates,
@@ -92,7 +93,46 @@ export type Snapshot = {
   categories: SnapshotCategory[];
   moneyAccounts: SnapshotMoneyAccount[];
   recurringSeries: Record<string, unknown>[];
+  /**
+   * Incluye las archivadas (`isArchived: true` es el borrado) para que un
+   * dispositivo que restaura también las retire. El progreso no viaja.
+   */
+  savingsGoals: SnapshotSavingsGoal[];
   transactions: Record<string, unknown>[];
+};
+
+export type SnapshotSavingsGoal = {
+  id: string;
+  spaceId: string;
+  name: string;
+  icon: string;
+  colorToken: string;
+  targetAmountMinor: string;
+  currency: string;
+  targetDate: string | null;
+  status: "active" | "completed" | "cancelled";
+  createdBy: string | null;
+  isArchived: boolean;
+  createdAt: Date;
+  updatedAt: Date;
+  archivedAt: Date | null;
+};
+
+const savingsGoalColumns = {
+  id: savingsGoals.id,
+  spaceId: savingsGoals.spaceId,
+  name: savingsGoals.name,
+  icon: savingsGoals.icon,
+  colorToken: savingsGoals.colorToken,
+  targetAmountMinor: savingsGoals.targetAmountMinor,
+  currency: savingsGoals.currency,
+  targetDate: savingsGoals.targetDate,
+  status: savingsGoals.status,
+  createdBy: savingsGoals.createdBy,
+  isArchived: savingsGoals.isArchived,
+  createdAt: savingsGoals.createdAt,
+  updatedAt: savingsGoals.updatedAt,
+  archivedAt: savingsGoals.archivedAt,
 };
 
 /** Cambios desde un cursor. Los espacios viajan siempre completos. */
@@ -178,7 +218,7 @@ async function readMemberships(db: Database, userId: string): Promise<Membership
 }
 
 async function readDeltaCollections(db: Database, spaceIds: string[], since: Date) {
-  const [categoryRows, accountRows, seriesRows, transactionRows] = await runReadBatch(db, [
+  const [categoryRows, accountRows, seriesRows, transactionRows, savingsGoalRows] = await runReadBatch(db, [
     db
       .select({
         id: categories.id,
@@ -248,6 +288,7 @@ async function readDeltaCollections(db: Database, spaceIds: string[], since: Dat
         title: transactions.title,
         occurredOn: transactions.occurredOn,
         occurredTime: transactions.occurredTime,
+        savingsGoalId: transactions.savingsGoalId,
         note: transactions.note,
         createdBy: transactions.createdBy,
         recurrence: transactions.recurrence,
@@ -261,6 +302,11 @@ async function readDeltaCollections(db: Database, spaceIds: string[], since: Dat
       })
       .from(transactions)
       .where(and(inArray(transactions.spaceId, spaceIds), gt(transactions.serverUpdatedAt, since))),
+    // Al final del batch: las lecturas anteriores conservan su posición.
+    db
+      .select(savingsGoalColumns)
+      .from(savingsGoals)
+      .where(and(inArray(savingsGoals.spaceId, spaceIds), gt(savingsGoals.serverUpdatedAt, since))),
   ]);
 
   const categoryIds = categoryRows.map((row) => row.id);
@@ -316,7 +362,7 @@ async function readDeltaCollections(db: Database, spaceIds: string[], since: Dat
       : [],
   ]);
 
-  return { categoryRows, budgetRows, accountRows, balanceRows, seriesRows, transactionRows, referenceRateRows };
+  return { categoryRows, budgetRows, accountRows, balanceRows, seriesRows, transactionRows, referenceRateRows, savingsGoalRows };
 }
 
 type RawCollections = {
@@ -327,10 +373,11 @@ type RawCollections = {
   seriesRows: any[];
   transactionRows: any[];
   referenceRateRows: any[];
+  savingsGoalRows: any[];
 };
 
 function shapeCollections(rows: RawCollections) {
-  const { categoryRows, budgetRows, accountRows, balanceRows, seriesRows, transactionRows, referenceRateRows } = rows;
+  const { categoryRows, budgetRows, accountRows, balanceRows, seriesRows, transactionRows, referenceRateRows, savingsGoalRows } = rows;
 
   const budgetsByCategory = new Map<string, SnapshotCategory["budgets"]>();
   for (const budget of budgetRows) {
@@ -376,6 +423,10 @@ function shapeCollections(rows: RawCollections) {
       ...series,
       amountMinor: serializeMinorAmount(series.amountMinor),
     })),
+    savingsGoals: (savingsGoalRows ?? []).map((goal): SnapshotSavingsGoal => ({
+      ...goal,
+      targetAmountMinor: serializeMinorAmount(goal.targetAmountMinor),
+    })),
     transactions: transactionRows.map((transaction) => ({
       ...transaction,
       amountMinor: serializeMinorAmount(transaction.amountMinor),
@@ -385,7 +436,7 @@ function shapeCollections(rows: RawCollections) {
   };
 }
 
-const EMPTY_COLLECTIONS = { categories: [], moneyAccounts: [], recurringSeries: [], transactions: [] };
+const EMPTY_COLLECTIONS = { categories: [], moneyAccounts: [], recurringSeries: [], savingsGoals: [], transactions: [] };
 
 export async function buildSnapshot(db: Database, userId: string): Promise<Snapshot> {
   const memberships = await readMemberships(db, userId);
@@ -397,7 +448,7 @@ export async function buildSnapshot(db: Database, userId: string): Promise<Snaps
   }
 
   // Orden exacto de lecturas conservado para compatibilidad con mocks y tests unitarios.
-  const [memberRows, categoryRows, budgetRows, accountRows, balanceRows, seriesRows, transactionRows, referenceRateRows] =
+  const [memberRows, categoryRows, budgetRows, accountRows, balanceRows, seriesRows, transactionRows, referenceRateRows, savingsGoalRows] =
     await runReadBatch(db, [
       db
         .select({
@@ -504,7 +555,8 @@ export async function buildSnapshot(db: Database, userId: string): Promise<Snaps
           currency: transactions.currency,
           title: transactions.title,
           occurredOn: transactions.occurredOn,
-        occurredTime: transactions.occurredTime,
+          occurredTime: transactions.occurredTime,
+          savingsGoalId: transactions.savingsGoalId,
           note: transactions.note,
           createdBy: transactions.createdBy,
           recurrence: transactions.recurrence,
@@ -531,6 +583,11 @@ export async function buildSnapshot(db: Database, userId: string): Promise<Snaps
         .from(transactionReferenceRates)
         .innerJoin(transactions, eq(transactionReferenceRates.transactionId, transactions.id))
         .where(inArray(transactions.spaceId, spaceIds)),
+      // Al final del batch: las lecturas anteriores conservan su posición.
+      db
+        .select(savingsGoalColumns)
+        .from(savingsGoals)
+        .where(inArray(savingsGoals.spaceId, spaceIds)),
     ]);
 
   return {
@@ -546,6 +603,7 @@ export async function buildSnapshot(db: Database, userId: string): Promise<Snaps
       seriesRows,
       transactionRows,
       referenceRateRows,
+      savingsGoalRows,
     }),
   };
 }

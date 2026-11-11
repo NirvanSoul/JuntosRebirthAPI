@@ -93,7 +93,7 @@ describe("bootstrap schema regression against PostgreSQL", () => {
     expect(repaired.activeFinancialContext).toEqual(first.activeFinancialContext);
   });
 
-  it("has the 5 server_updated_at triggers installed on sync collections", async () => {
+  it("has the 6 server_updated_at triggers installed on sync collections", async () => {
     const result = await db.execute<{ trigger_name: string }>(
       sql`SELECT DISTINCT trigger_name FROM information_schema.triggers WHERE trigger_schema = 'public' AND trigger_name LIKE '%_touch_server_updated_at' ORDER BY trigger_name`,
     );
@@ -102,6 +102,7 @@ describe("bootstrap schema regression against PostgreSQL", () => {
       "categories_touch_server_updated_at",
       "money_accounts_touch_server_updated_at",
       "recurring_transaction_series_touch_server_updated_at",
+      "savings_goals_touch_server_updated_at",
       "spaces_touch_server_updated_at",
       "transactions_touch_server_updated_at",
     ]);

@@ -9,6 +9,7 @@ import {
   moneyAccountBalances,
   moneyAccounts,
   recurringTransactionSeries,
+  savingsGoals,
   spaces,
   transactionReferenceRates,
   transactionAliases,
@@ -30,10 +31,18 @@ export type SpaceSyncPayload = {
   categories: Row[];
   moneyAccounts: Row[];
   recurringSeries: Row[];
+  /** Opcional: una app anterior a las metas sincronizadas no lo envía. */
+  savingsGoals?: Row[];
   transactions: Row[];
 };
 
-type SyncCollection = "categories" | "moneyAccounts" | "recurringSeries" | "transactions";
+/** El lote ya normalizado: `savingsGoals` ausente equivale a `[]`. */
+type NormalizedPayload = SpaceSyncPayload & { savingsGoals: Row[] };
+
+type SyncCollection = "categories" | "moneyAccounts" | "recurringSeries" | "savingsGoals" | "transactions";
+
+const SYNC_COLLECTIONS = ["categories", "moneyAccounts", "recurringSeries", "savingsGoals", "transactions"] as const;
+const SAVINGS_GOAL_STATUSES = new Set(["active", "completed", "cancelled"]);
 
 /**
  * Una versión enviada que el servidor no aplicó. `NEWER_VERSION`: el servidor
@@ -67,6 +76,7 @@ export type SpaceSyncResult = {
   categoryCount: number;
   moneyAccountCount: number;
   recurringSeriesCount: number;
+  savingsGoalCount: number;
   transactionCount: number;
   transactions?: SyncedTransaction[];
   /** Solo presente si alguna versión enviada no se aplicó. */
@@ -319,9 +329,11 @@ export async function syncSpaceData(
 ): Promise<SpaceSyncResult> {
   const installationId = text(payload.installationId);
   if (!installationId) throw syncIssue("INVALID_SYNC_PAYLOAD", ["installationId"], "REQUIRED_STRING");
-  validatePayload(payload);
+  const normalized: NormalizedPayload = { ...payload, savingsGoals: payload.savingsGoals ?? [] };
+  validatePayload(normalized);
+  payload = normalized;
 
-  let attempt = await syncOnceRetryingTransient(db, spaceId, userId, payload, installationId, creatorCountryCode);
+  let attempt = await syncOnceRetryingTransient(db, spaceId, userId, normalized, installationId, creatorCountryCode);
   const result = attempt.result;
   // Un movimiento que no cambiaba importe/moneda/fecha conserva sus tasas
   // congeladas; si otra petición cambió esos campos entre la lectura y el
@@ -334,7 +346,7 @@ export async function syncSpaceData(
       db,
       spaceId,
       userId,
-      { ...payload, categories: [], moneyAccounts: [], recurringSeries: [], transactions: payload.transactions.filter((row) => attempt.raced.has(text(row.id))) },
+      { ...normalized, categories: [], moneyAccounts: [], recurringSeries: [], savingsGoals: [], transactions: normalized.transactions.filter((row) => attempt.raced.has(text(row.id))) },
       installationId,
       creatorCountryCode,
     );
@@ -372,7 +384,7 @@ async function syncOnce(
   db: Database,
   spaceId: string,
   userId: string,
-  payload: SpaceSyncPayload,
+  payload: NormalizedPayload,
   installationId: string,
   creatorCountryCode: string | null,
 ): Promise<{ result: SpaceSyncResult; raced: Set<string> }> {
@@ -401,6 +413,7 @@ async function syncOnce(
     existingTransactions,
     existingCategoryAliases,
     existingTransactionAliases,
+    existingGoals,
   ] = await Promise.all([
       db
         .select({
@@ -464,11 +477,21 @@ async function syncOnce(
         })
         .from(transactionAliases)
         .where(eq(transactionAliases.spaceId, spaceId)),
+      db
+        .select({
+          id: savingsGoals.id,
+          sourceInstallationId: savingsGoals.sourceInstallationId,
+          sourceLocalId: savingsGoals.sourceLocalId,
+          currency: savingsGoals.currency,
+        })
+        .from(savingsGoals)
+        .where(eq(savingsGoals.spaceId, spaceId)),
     ]);
 
   const categoryIds = resolveCategoryIds(existingCategories, payload.categories, installationId);
   const accountIds = resolveIds(existingAccounts, moneyAccountRows, installationId);
   const seriesIds = resolveIds(existingSeries, payload.recurringSeries, installationId);
+  const goalIds = resolveIds(existingGoals, payload.savingsGoals, installationId);
 
   // La selección de CUSTOM no vive en `transactions`: solo existe en la fila
   // congelada. Se lee exclusivamente para conservarla cuando el cliente no
@@ -497,6 +520,7 @@ async function syncOnce(
   const knownCategories = referenceMap(categoryIds, existingCategories, ownAliases);
   const knownAccounts = referenceMap(accountIds, existingAccounts);
   const knownSeries = referenceMap(seriesIds, existingSeries);
+  const knownGoals = referenceMap(goalIds, existingGoals);
 
   const now = new Date();
   const transactionIds = resolveTransactionIds(
@@ -536,6 +560,25 @@ async function syncOnce(
           "USD",
         );
       }
+    }
+  }
+  if (space.countryCode === "VE") {
+    const existingGoalCurrency = new Map(existingGoals.map((goal) => [goal.id, goal.currency]));
+    for (const [index, goal] of payload.savingsGoals.entries()) {
+      if (goal.currency === "USD" || goal.currency === "VES") continue;
+      // Igual que un movimiento: una meta heredada de otro país puede volver a
+      // subirse con su moneda (p.ej. para archivarla), pero no se crea ni se
+      // cambia a una moneda fuera del libro VE.
+      if (existingGoalCurrency.get(goalIds.get(text(goal.id))!) === goal.currency) continue;
+      throw syncIssue(
+        "INVALID_SYNC_PAYLOAD",
+        ["savingsGoals", index, "currency"],
+        "VE_ALLOWS_USD_OR_VES",
+        goal,
+        "savingsGoal",
+        "VE",
+        "USD",
+      );
     }
   }
   const source = (localId: string) => ({
@@ -810,6 +853,60 @@ async function syncOnce(
     );
   }
 
+  // Metas antes que movimientos: un movimiento del mismo lote puede apuntar a
+  // una meta nueva, y su vínculo se resuelve en SQL contra la fila ya escrita.
+  for (const row of payload.savingsGoals) {
+    const localId = text(row.id);
+    const id = goalIds.get(localId)!;
+    const updatedAt = date(row.updatedAt, now);
+    const isArchived = Boolean(row.isArchived);
+
+    upsertParent(
+      "savingsGoals",
+      savingsGoals,
+      id,
+      updatedAt,
+      db
+        .insert(savingsGoals)
+        .values({
+          id,
+          spaceId,
+          name: text(row.name),
+          icon: text(row.icon),
+          colorToken: text(row.colorToken),
+          targetAmountMinor: BigInt(integer(row.targetAmountMinor)),
+          currency: text(row.currency),
+          targetDate: row.targetDate == null ? null : dateOnly(row.targetDate, ""),
+          status: savingsGoalStatus(row.status),
+          createdBy: userId,
+          ...source(localId),
+          isArchived,
+          archivedAt: isArchived ? updatedAt : null,
+          createdAt: date(row.createdAt, now),
+          updatedAt,
+        })
+        .onConflictDoUpdate({
+          target: savingsGoals.id,
+          set: {
+            name: sql`excluded.name`,
+            icon: sql`excluded.icon`,
+            colorToken: sql`excluded.color_token`,
+            targetAmountMinor: sql`excluded.target_amount_minor`,
+            currency: sql`excluded.currency`,
+            targetDate: sql`excluded.target_date`,
+            status: sql`excluded.status`,
+            createdBy: sql`COALESCE(${savingsGoals.createdBy}, excluded.created_by)`,
+            sourceInstallationId: sql`excluded.source_installation_id`,
+            sourceLocalId: sql`excluded.source_local_id`,
+            isArchived: sql`excluded.is_archived`,
+            archivedAt: sql`excluded.archived_at`,
+            updatedAt: sql`excluded.updated_at`,
+          },
+          setWhere: sql`${savingsGoals.spaceId} = ${spaceId} AND excluded.updated_at >= ${savingsGoals.updatedAt}`,
+        }),
+    );
+  }
+
   const writtenTransactionIds = new Set<string>();
   const syncedTransactionById = new Map<string, Omit<SyncedTransaction, "localId" | "applied">>();
   // Movimientos que conservan sus tasas porque su importe no cambió; ver
@@ -868,6 +965,12 @@ async function syncOnce(
     // tasas: es informativa.
     const hasOccurredTime = Object.prototype.hasOwnProperty.call(row, "occurredTime");
     const occurredTime = hasOccurredTime ? (row.occurredTime as string | null) : null;
+    // Igual que la hora: ausente conserva el vínculo guardado y `null` lo
+    // quita. Una meta desconocida, archivada o de otro espacio no rechaza el
+    // movimiento: se guarda sin meta. La comprobación va en SQL, dentro del
+    // batch y después de escribir las metas del lote.
+    const hasSavingsGoalId = Object.prototype.hasOwnProperty.call(row, "savingsGoalId");
+    const savingsGoalId = hasSavingsGoalId ? savingsGoalReference(knownGoals.get(text(row.savingsGoalId)), spaceId) : null;
 
     upsertParent(
       "transactions",
@@ -889,6 +992,7 @@ async function syncOnce(
           title: text(row.title),
           occurredOn,
           occurredTime,
+          savingsGoalId,
           note: stringOrNull(row.note),
           recurrence: recurrenceKind(row.recurrence),
           recurrenceGroupId: stringOrNull(row.recurrenceGroupId),
@@ -912,6 +1016,7 @@ async function syncOnce(
             title: sql`excluded.title`,
             occurredOn: sql`excluded.occurred_on`,
             ...(hasOccurredTime ? { occurredTime: sql`excluded.occurred_time` } : {}),
+            ...(hasSavingsGoalId ? { savingsGoalId: sql`excluded.savings_goal_id` } : {}),
             note: sql`excluded.note`,
             recurrence: sql`excluded.recurrence`,
             recurrenceGroupId: sql`excluded.recurrence_group_id`,
@@ -997,9 +1102,10 @@ async function syncOnce(
     categories: categoryIds,
     moneyAccounts: accountIds,
     recurringSeries: seriesIds,
+    savingsGoals: goalIds,
     transactions: transactionIds,
   };
-  for (const collection of ["categories", "moneyAccounts", "recurringSeries", "transactions"] as const) {
+  for (const collection of SYNC_COLLECTIONS) {
     for (const row of payload[collection]) {
       const localId = text(row.id);
       const id = idsByCollection[collection].get(localId)!;
@@ -1048,6 +1154,7 @@ async function syncOnce(
       categoryCount: payload.categories.length,
       moneyAccountCount: moneyAccountRows.length,
       recurringSeriesCount: payload.recurringSeries.length,
+      savingsGoalCount: payload.savingsGoals.length,
       transactionCount: payload.transactions.length,
       ...(syncedTransactions.length ? { transactions: syncedTransactions } : {}),
       ...(conflicts.length ? { conflicts } : {}),
@@ -1072,7 +1179,7 @@ async function readCanonicalVersions(
   const canonical = new Map<string, CanonicalVersion>();
   if (!rejected.length) return canonical;
 
-  for (const collection of ["categories", "moneyAccounts", "recurringSeries"] as const) {
+  for (const collection of ["categories", "moneyAccounts", "recurringSeries", "savingsGoals"] as const) {
     const group = rejected.filter((parent) => parent.collection === collection);
     if (!group.length) continue;
     const table = group[0]!.table;
@@ -1134,13 +1241,14 @@ function customRateIdValue(value: unknown): string | null | undefined {
 async function assertRemoteIdsBelongToSpace(
   db: Database,
   spaceId: string,
-  payload: SpaceSyncPayload,
+  payload: NormalizedPayload,
 ): Promise<void> {
   const categoryIds = remoteUuidIds(payload.categories);
   const accountIds = remoteUuidIds(payload.moneyAccounts);
   const seriesIds = remoteUuidIds(payload.recurringSeries);
   const transactionIds = remoteUuidIds(payload.transactions);
-  const [categoryOwners, accountOwners, seriesOwners, transactionOwners] = await Promise.all([
+  const goalIds = remoteUuidIds(payload.savingsGoals);
+  const [categoryOwners, accountOwners, seriesOwners, transactionOwners, goalOwners] = await Promise.all([
     categoryIds.length
       ? db.select({ id: categories.id, spaceId: categories.spaceId }).from(categories).where(inArray(categories.id, categoryIds))
       : Promise.resolve([]),
@@ -1153,12 +1261,16 @@ async function assertRemoteIdsBelongToSpace(
     transactionIds.length
       ? db.select({ id: transactions.id, spaceId: transactions.spaceId }).from(transactions).where(inArray(transactions.id, transactionIds))
       : Promise.resolve([]),
+    goalIds.length
+      ? db.select({ id: savingsGoals.id, spaceId: savingsGoals.spaceId }).from(savingsGoals).where(inArray(savingsGoals.id, goalIds))
+      : Promise.resolve([]),
   ]);
 
   assertCollectionOwners("categories", payload.categories, categoryOwners, spaceId);
   assertCollectionOwners("moneyAccounts", payload.moneyAccounts, accountOwners, spaceId);
   assertCollectionOwners("recurringSeries", payload.recurringSeries, seriesOwners, spaceId);
   assertCollectionOwners("transactions", payload.transactions, transactionOwners, spaceId);
+  assertCollectionOwners("savingsGoals", payload.savingsGoals, goalOwners, spaceId);
 }
 
 function remoteUuidIds(rows: Row[]): string[] {
@@ -1168,7 +1280,7 @@ function remoteUuidIds(rows: Row[]): string[] {
 }
 
 function assertCollectionOwners(
-  collection: keyof Pick<SpaceSyncPayload, "categories" | "moneyAccounts" | "recurringSeries" | "transactions">,
+  collection: SyncCollection,
   rows: Row[],
   owners: { id: string; spaceId: string }[],
   spaceId: string,
@@ -1185,12 +1297,40 @@ function assertCollectionOwners(
   );
 }
 
-function validatePayload(payload: SpaceSyncPayload): void {
+function validatePayload(payload: NormalizedPayload): void {
+  if (!Array.isArray(payload.savingsGoals)) throw syncIssue("INVALID_SYNC_PAYLOAD", ["savingsGoals"], "EXPECTED_ARRAY");
   validateUniqueLocalIds(payload);
   for (const [index, row] of payload.categories.entries()) validateSyncedCategory(row, index);
   for (const [index, row] of payload.moneyAccounts.entries()) validateSyncedAccount(row, index);
   for (const [index, row] of payload.recurringSeries.entries()) validateSyncedSeries(row, index);
+  for (const [index, row] of payload.savingsGoals.entries()) validateSyncedSavingsGoal(row, index);
   for (const [index, row] of payload.transactions.entries()) validateSyncedTransaction(row, index);
+}
+
+/**
+ * La moneda se valida aquí con `currencyCode`; la regla de VE (solo USD/VES)
+ * se aplica en `syncOnce`, cuando ya se conoce el país del espacio, igual que
+ * con los movimientos.
+ */
+function validateSyncedSavingsGoal(row: Row, index: number): void {
+  assertAllowedFields(row, index, "savingsGoals", "savingsGoal", [
+    "id", "remoteId", "name", "icon", "colorToken", "targetAmountMinor", "currency",
+    "targetDate", "status", "createdBy", "isArchived", "createdAt", "updatedAt",
+  ]);
+  requiredText(row.name, ["savingsGoals", index, "name"], row, "savingsGoal");
+  requiredText(row.icon, ["savingsGoals", index, "icon"], row, "savingsGoal");
+  requiredText(row.colorToken, ["savingsGoals", index, "colorToken"], row, "savingsGoal");
+  positiveInteger(row.targetAmountMinor, ["savingsGoals", index, "targetAmountMinor"], row, "savingsGoal");
+  currencyCode(row.currency, ["savingsGoals", index, "currency"], row, "savingsGoal");
+  if (row.targetDate !== null && row.targetDate !== undefined) {
+    requiredDateOnly(row.targetDate, ["savingsGoals", index, "targetDate"], row, "savingsGoal");
+  }
+  if (typeof row.status !== "string" || !SAVINGS_GOAL_STATUSES.has(row.status)) {
+    throw syncIssue("INVALID_SYNC_PAYLOAD", ["savingsGoals", index, "status"], "INVALID_SAVINGS_GOAL_STATUS", row, "savingsGoal");
+  }
+  requiredBoolean(row.isArchived, ["savingsGoals", index, "isArchived"], row, "savingsGoal");
+  requiredTimestamp(row.createdAt, ["savingsGoals", index, "createdAt"], row, "savingsGoal");
+  requiredTimestamp(row.updatedAt, ["savingsGoals", index, "updatedAt"], row, "savingsGoal");
 }
 
 function validateSyncedCategory(row: Row, index: number): void {
@@ -1284,7 +1424,7 @@ function validateSyncedTransaction(row: Row, index: number) {
     "id", "remoteId", "categoryId", "moneyAccountId", "createdBy", "type",
     "amountMinor", "currency", "title", "occurredOn", "note", "recurrence",
     "recurrenceGroupId", "recurrenceSeriesId", "sourceTransactionId", "isArchived",
-    "createdAt", "updatedAt", "customRateId", "occurredTime",
+    "createdAt", "updatedAt", "customRateId", "occurredTime", "savingsGoalId",
   ]);
   const unexpected = Object.keys(row).find((field) => !allowedFields.has(field));
   if (unexpected) throw syncIssue("INVALID_SYNC_PAYLOAD", ["transactions", index, unexpected], "FIELD_NOT_ALLOWED", row, "transaction");
@@ -1301,6 +1441,11 @@ function validateSyncedTransaction(row: Row, index: number) {
   // desconocido" (`FIELD_NOT_ALLOWED`), que la app usa para dejar de enviarla.
   if (Object.prototype.hasOwnProperty.call(row, "occurredTime") && row.occurredTime !== null && !isTimeOfDay(row.occurredTime)) {
     throw syncIssue("INVALID_SYNC_PAYLOAD", ["transactions", index, "occurredTime"], "INVALID_TIME_OF_DAY", row, "transaction");
+  }
+  // Una referencia desconocida se guarda como `null`; solo un tipo erróneo
+  // invalida el lote.
+  if (Object.prototype.hasOwnProperty.call(row, "savingsGoalId") && row.savingsGoalId !== null && typeof row.savingsGoalId !== "string") {
+    throw syncIssue("INVALID_SYNC_PAYLOAD", ["transactions", index, "savingsGoalId"], "EXPECTED_STRING_OR_NULL", row, "transaction");
   }
   requiredBoolean(row.isArchived, ["transactions", index, "isArchived"], row, "transaction");
   requiredTimestamp(row.createdAt, ["transactions", index, "createdAt"], row, "transaction");
@@ -1326,8 +1471,8 @@ function validatePrimaryAccountBalance(row: Row, index: number): void {
   }
 }
 
-function validateUniqueLocalIds(payload: SpaceSyncPayload): void {
-  for (const collection of ["categories", "moneyAccounts", "recurringSeries", "transactions"] as const) {
+function validateUniqueLocalIds(payload: NormalizedPayload): void {
+  for (const collection of SYNC_COLLECTIONS) {
     const seen = new Set<string>();
     for (const [index, row] of payload[collection].entries()) {
       const id = text(row.id);
@@ -1482,6 +1627,20 @@ function nullableReference(map: Map<string, string>, value: unknown): string | n
   const localId = text(value);
   if (!localId) return undefined;
   return map.get(localId);
+}
+
+/**
+ * Vínculo a una meta resuelto dentro del batch: solo si existe en este espacio
+ * y no está archivada. Si no, `NULL` (y la FK nunca falla).
+ */
+function savingsGoalReference(goalId: string | undefined, spaceId: string) {
+  if (!goalId) return null;
+  return sql`(SELECT ${savingsGoals.id} FROM ${savingsGoals} WHERE ${savingsGoals.id} = ${goalId}::uuid AND ${savingsGoals.spaceId} = ${spaceId}::uuid AND ${savingsGoals.isArchived} = false)`;
+}
+
+function savingsGoalStatus(value: unknown) {
+  if (value === "active" || value === "completed" || value === "cancelled") return value;
+  throw new Error("INVALID_PAYLOAD");
 }
 
 const TIME_OF_DAY = /^([01][0-9]|2[0-3]):[0-5][0-9]$/;

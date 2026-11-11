@@ -77,6 +77,16 @@ healthRoute.get("/health/db", async (c) => {
           WHERE table_schema = 'public'
             AND table_name = 'transactions'
             AND column_name = 'occurred_time'
+        )
+        -- Migración 0037: metas de ahorro. Sin ella cada sync con movimientos
+        -- falla (el upsert escribe savings_goal_id).
+        AND to_regclass('public.savings_goals') IS NOT NULL
+        AND EXISTS (
+          SELECT 1
+          FROM information_schema.columns
+          WHERE table_schema = 'public'
+            AND table_name = 'transactions'
+            AND column_name = 'savings_goal_id'
         ) AS schema_current
     `);
     const rows = Array.isArray(result) ? result : result.rows;
