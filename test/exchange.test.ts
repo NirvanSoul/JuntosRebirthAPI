@@ -72,6 +72,36 @@ describe("Exchange routes", () => {
     await expect(response.json()).resolves.toEqual({ data: preview });
   });
 
+  it("POST /v1/exchange/preview accepts the movement date sent when editing an old movement", async () => {
+    const { testApp, deps } = setup({ previewConversion: vi.fn().mockResolvedValue({}) });
+    const response = await testApp.request("/v1/exchange/preview", {
+      method: "POST",
+      body: JSON.stringify({
+        countryCode: "VE",
+        amount: "10000.00",
+        currency: "VES",
+        occurredOn: "2026-08-15",
+        occurredAt: "2026-08-15T18:30:00.000Z",
+      }),
+    }, bindings);
+    expect(response.status).toBe(200);
+    expect(deps.previewConversion).toHaveBeenCalledWith(expect.anything(), { amount: "10000.00", currency: "VES" });
+  });
+
+  it.each([
+    ["an impossible occurredOn", { occurredOn: "2026-02-30" }],
+    ["a non-ISO occurredAt", { occurredAt: "ayer" }],
+    ["an unknown field", { foo: "bar" }],
+  ])("POST /v1/exchange/preview rejects %s", async (_label, extra) => {
+    const { testApp, deps } = setup();
+    const response = await testApp.request("/v1/exchange/preview", {
+      method: "POST",
+      body: JSON.stringify({ countryCode: "VE", amount: "100", currency: "USD", ...extra }),
+    }, bindings);
+    expect(response.status).toBe(400);
+    expect(deps.previewConversion).not.toHaveBeenCalled();
+  });
+
   describe("GET /v1/exchange/rates/at", () => {
     const ratesAt = { date: "2026-08-15", time: "14:30", bcv: { effectiveDate: "2026-08-14", usd: "150.0000000000", eur: "170.0000000000" }, usdt: { rate: "210.0000000000", precision: "daily_average", observedAt: null } };
 

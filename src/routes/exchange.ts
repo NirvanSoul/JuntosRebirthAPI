@@ -100,11 +100,25 @@ function handleUnavailable(c: Parameters<typeof errorResponse>[0], error: unknow
   return errorResponse(c, "INTERNAL_SERVER_ERROR");
 }
 
+/**
+ * `occurredOn`/`occurredAt` son opcionales: la app los envía al crear o editar
+ * un movimiento con fecha pasada. Se validan pero todavía no cambian la tasa,
+ * porque el snapshot que se congela al guardar también usa las tasas vigentes;
+ * si el preview usara las del día, mostraría un monto distinto al guardado.
+ */
 async function parsePreview(request: Request) {
-  const body = await parseBody(request, ["countryCode", "amount", "currency"]);
+  const body = await parseBody(request, ["countryCode", "amount", "currency", "occurredOn", "occurredAt"]);
   if (!body) return null;
   if (body.countryCode !== "VE") return null;
   if (!isPositiveDecimal(body.amount)) return null;
   if (body.currency !== "VES" && body.currency !== "USD") return null;
+  if (body.occurredOn !== undefined && body.occurredOn !== null && !parseIsoDate(body.occurredOn)) return null;
+  if (body.occurredAt !== undefined && body.occurredAt !== null && !isIsoInstant(body.occurredAt)) return null;
   return { amount: body.amount, currency: body.currency } as const;
+}
+
+function isIsoInstant(value: unknown): boolean {
+  return typeof value === "string"
+    && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?(Z|[+-]\d{2}:\d{2})$/.test(value)
+    && !Number.isNaN(Date.parse(value));
 }
