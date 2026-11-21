@@ -55,6 +55,26 @@ Ahora también borra:
 Además revoca **las demás sesiones** de la persona: otro dispositivo recibe 401.
 La sesión que pidió el borrado sigue válida para volver a hacer bootstrap.
 
+## A5: informe de errores del cliente (`POST /v1/client-errors`)
+
+Implementa el contrato de `Bible/API.md` de la app:
+
+- Requiere sesión. El cuerpo es `{ reports: [...] }`, con 1 a 20 informes y como
+  mucho 64 KB. Responde `204`. Un cuerpo mal formado, vacío o con más de 20
+  informes recibe `400 INVALID_REQUEST`.
+- Lista blanca: las claves desconocidas se descartan y cada campo que no cumple
+  su patrón se omite, sin perder el informe. Un informe sin `area` o `kind`
+  válidos se ignora.
+- `message` y `stack` solo se aceptan en informes `kind: "js"`. Se vuelven a
+  sanear: correos → `[email]`, números de 4 o más cifras → `[n]`, `message` ≤ 200
+  caracteres y `stack` ≤ 15 líneas y 2 000 caracteres.
+- Límite: 30 peticiones por usuario y hora (tabla `rate_limit`). Por encima se
+  responde `429 TOO_MANY_ATTEMPTS` sin registrar nada. Si la base falla, el
+  informe se registra igual.
+- Cada informe se registra como `{"event":"client_error","userId":…}` en los
+  logs del Worker, junto a `sync_validation_failure`. No se guarda nada en la
+  base.
+
 ## Mejoras no bloqueantes
 
 - **`categories[]` en la respuesta del sync:** `{ localId, remoteId }` por
@@ -80,5 +100,6 @@ La sesión que pidió el borrado sigue válida para volver a hacer bootstrap.
 
 - `test/integration/movement-rate-date.test.ts`
 - `test/integration/sync-volume.test.ts`
+- `test/client-errors.test.ts` y `test/integration/client-errors.test.ts`
 - casos nuevos en `sync-conflicts.test.ts` (nota, `remoteId` fusionado, NUL) y
   en `members-invitations.test.ts` (borrado de datos y sesiones)

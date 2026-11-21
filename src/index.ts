@@ -31,6 +31,7 @@ import { createChangesRoute, createSnapshotRoute, createSpaceSyncRoute } from ".
 import { createAvatarsRoute } from "./routes/avatars";
 import { createPushTokensRoute } from "./routes/push-tokens";
 import { createImportsRoute } from "./routes/imports";
+import { createClientErrorsRoute } from "./routes/client-errors";
 import { observeSyncPolling } from "./middleware/sync-observability";
 
 const app = new Hono<{ Bindings: Bindings }>();
@@ -95,6 +96,7 @@ app.route("/v1", accountRoute);
 app.route("/v1/exchange/custom-rates", createCustomExchangeRatesRoute());
 app.route("/v1", createAvatarsRoute());
 app.route("/v1/me/push-tokens", createPushTokensRoute());
+app.route("/v1/client-errors", createClientErrorsRoute());
 app.route("/v1", createImportsRoute());
 app.route("/v1/sync", createSnapshotRoute());
 app.route("/v1/sync", createChangesRoute());
