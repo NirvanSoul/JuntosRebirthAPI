@@ -5,12 +5,14 @@ import type { Bindings } from "../types/env";
 
 export type AuthVariables = {
   currentUserId: string;
+  /** Sesión de esta petición; ausente en resolutores de prueba que no la dan. */
+  currentSessionId?: string;
 };
 
 type SessionResolver = (
   headers: Headers,
   bindings: Bindings,
-) => Promise<{ userId: string; emailVerified: boolean } | null>;
+) => Promise<{ userId: string; emailVerified: boolean; sessionId?: string } | null>;
 
 export function createRequireAuth(resolveSession: SessionResolver) {
   return createMiddleware<{ Bindings: Bindings; Variables: AuthVariables }>(
@@ -29,6 +31,7 @@ export function createRequireAuth(resolveSession: SessionResolver) {
         }
 
         c.set("currentUserId", session.userId);
+        if (session.sessionId) c.set("currentSessionId", session.sessionId);
         await next();
       } catch {
         return errorResponse(c, "UNAUTHORIZED");
@@ -41,6 +44,6 @@ export const requireAuth = createRequireAuth(async (headers, bindings) => {
   const session = await createAuth(bindings).api.getSession({ headers });
 
   return session
-    ? { userId: session.user.id, emailVerified: session.user.emailVerified }
+    ? { userId: session.user.id, emailVerified: session.user.emailVerified, sessionId: session.session.id }
     : null;
 });

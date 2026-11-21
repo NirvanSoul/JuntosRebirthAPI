@@ -175,7 +175,9 @@ export function createAccountRoute(deps: Dependencies = defaults) {
       if (c.env.AVATARS) {
         await deps.deleteAvatar(deps.createDb(c.env.DATABASE_URL), c.env.AVATARS, userId);
       }
-      await deps.deleteAccountData(deps.createDb(c.env.DATABASE_URL), userId);
+      await deps.deleteAccountData(deps.createDb(c.env.DATABASE_URL), userId, {
+        keepSessionId: c.get("currentSessionId") ?? null,
+      });
       return c.body(null, 204);
     } catch (error) {
       logFailure("account_data_deletion", error);

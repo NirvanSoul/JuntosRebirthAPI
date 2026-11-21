@@ -19,10 +19,10 @@ import {
   isCategoryBudgetScheduleIssue,
   parseCategoryBudgetSchedule,
 } from "./category-budget-schedule";
-import { buildMovementSnapshot, type MovementSnapshot } from "./exchange-rates";
+import { buildMovementSnapshot, type MovementRateCache, type MovementSnapshot } from "./exchange-rates";
 import { exchangeSnapshotFromRows, snapshotReferenceRateValues, type ExchangeSnapshotDTO } from "./transactions";
 import { isUniqueViolation } from "../lib/pg";
-import { isTransientConcurrencyFailure } from "../lib/database-errors";
+import { databaseErrorCodes, isTransientConcurrencyFailure } from "../lib/database-errors";
 
 type Row = Record<string, unknown>;
 
@@ -78,6 +78,12 @@ export type SpaceSyncResult = {
   recurringSeriesCount: number;
   savingsGoalCount: number;
   transactionCount: number;
+  /**
+   * Id remoto de cada categoría enviada. Puede no ser el que propuso el
+   * cliente: una categoría con `templateKey` se fusiona en la que ya tenía el
+   * espacio, y el cliente debe enlazar su fila local a esa en vez de crear otra.
+   */
+  categories?: { localId: string; remoteId: string }[];
   transactions?: SyncedTransaction[];
   /** Solo presente si alguna versión enviada no se aplicó. */
   conflicts?: SyncConflict[];
@@ -365,19 +371,138 @@ export async function syncSpaceData(
  * Un interbloqueo o fallo de serialización aborta el batch completo (no se
  * confirma nada), así que se repite una vez con una lectura nueva. Si vuelve a
  * ocurrir, el cliente recibe `409 SYNC_CONCURRENT_UPDATE` y reintenta.
+ *
+ * Una violación de unicidad (`23505`) en `templateKey` o en el par
+ * instalación/id local es la misma carrera: dos peticiones leyeron el espacio
+ * antes de que la otra insertara. La lectura nueva ya ve la fila ganadora y la
+ * enlaza. Antes salía como 500.
  */
 async function syncOnceRetryingTransient(...args: Parameters<typeof syncOnce>): ReturnType<typeof syncOnce> {
   try {
     return await syncOnce(...args);
   } catch (error) {
-    if (!isTransientConcurrencyFailure(error)) throw error;
+    if (!isRetryableSyncRace(error)) throw error;
   }
   try {
     return await syncOnce(...args);
   } catch (error) {
-    if (isTransientConcurrencyFailure(error)) throw new SyncConcurrentUpdateError();
+    if (isRetryableSyncRace(error)) throw new SyncConcurrentUpdateError();
     throw error;
   }
+}
+
+function isRetryableSyncRace(error: unknown): boolean {
+  return isTransientConcurrencyFailure(error) || databaseErrorCodes(error).includes("23505");
+}
+
+/** Quita caracteres NUL: PostgreSQL los rechaza en `text` y el lote entero fallaba con 500. */
+function withoutNul(value: string): string {
+  return value.includes("\u0000") ? value.replaceAll("\u0000", "") : value;
+}
+
+/** Tope de valores por `IN (...)`: PostgreSQL admite 65 535 parámetros por sentencia. */
+const QUERY_CHUNK = 1000;
+
+function chunk<T>(values: T[], size: number): T[][] {
+  const chunks: T[][] = [];
+  for (let index = 0; index < values.length; index += size) chunks.push(values.slice(index, index + size));
+  return chunks;
+}
+
+const EXISTING_TRANSACTION_FIELDS = {
+  id: transactions.id,
+  sourceInstallationId: transactions.sourceInstallationId,
+  sourceLocalId: transactions.sourceLocalId,
+  categoryId: transactions.categoryId,
+  moneyAccountId: transactions.moneyAccountId,
+  type: transactions.type,
+  amountMinor: transactions.amountMinor,
+  currency: transactions.currency,
+  title: transactions.title,
+  occurredOn: transactions.occurredOn,
+  note: transactions.note,
+  recurrence: transactions.recurrence,
+  recurrenceGroupId: transactions.recurrenceGroupId,
+  recurrenceSeriesId: transactions.recurrenceSeriesId,
+  isArchived: transactions.isArchived,
+  accountingAmountMinorUsd: transactions.accountingAmountMinorUsd,
+};
+
+/**
+ * Lee solo los movimientos del espacio que este lote puede tocar, en vez del
+ * ledger completo: los enlazados por `(instalación, id local)` o por alias de
+ * esta instalación, los que el cliente nombra por `remoteId`, y las
+ * ocurrencias recurrentes con la misma serie y fecha. Es exactamente lo que
+ * necesita `resolveTransactionIds`; con un ledger grande la lectura completa
+ * (y el `IN` de sus tasas) superaba los límites del Worker y de parámetros.
+ */
+async function loadBatchTransactions(
+  db: Database,
+  spaceId: string,
+  installationId: string,
+  rows: Row[],
+  knownSeries: Map<string, string>,
+  fallbackDate: string,
+): Promise<{
+  existingTransactions: ExistingTransaction[];
+  existingTransactionAliases: { sourceInstallationId: string; sourceLocalId: string; transactionId: string }[];
+}> {
+  if (!rows.length) return { existingTransactions: [], existingTransactionAliases: [] };
+
+  const localIds = [...new Set(rows.map((row) => text(row.id)).filter(Boolean))];
+  const remoteIds = [...new Set(rows.flatMap((row) => typeof row.remoteId === "string" && UUID.test(row.remoteId) ? [row.remoteId] : []))];
+  const seriesIds = new Set<string>();
+  const occurrenceDates = new Set<string>();
+  for (const row of rows) {
+    const seriesId = reference(knownSeries, row.recurrenceSeriesId);
+    if (!seriesId) continue;
+    seriesIds.add(seriesId);
+    occurrenceDates.add(dateOnly(row.occurredOn, fallbackDate));
+  }
+
+  const aliases = (
+    await Promise.all(
+      chunk(localIds, QUERY_CHUNK).map((ids) =>
+        db
+          .select({
+            sourceInstallationId: transactionAliases.sourceInstallationId,
+            sourceLocalId: transactionAliases.sourceLocalId,
+            transactionId: transactionAliases.transactionId,
+          })
+          .from(transactionAliases)
+          .where(and(
+            eq(transactionAliases.spaceId, spaceId),
+            eq(transactionAliases.sourceInstallationId, installationId),
+            inArray(transactionAliases.sourceLocalId, ids),
+          ))),
+    )
+  ).flat();
+
+  const byId = [...new Set([...remoteIds, ...aliases.map((alias) => alias.transactionId)])];
+  const queries = [
+    ...chunk(localIds, QUERY_CHUNK).map((ids) =>
+      db.select(EXISTING_TRANSACTION_FIELDS).from(transactions).where(and(
+        eq(transactions.spaceId, spaceId),
+        eq(transactions.sourceInstallationId, installationId),
+        inArray(transactions.sourceLocalId, ids),
+      ))),
+    ...chunk(byId, QUERY_CHUNK).map((ids) =>
+      db.select(EXISTING_TRANSACTION_FIELDS).from(transactions).where(and(
+        eq(transactions.spaceId, spaceId),
+        inArray(transactions.id, ids),
+      ))),
+    ...(seriesIds.size
+      ? chunk([...occurrenceDates], QUERY_CHUNK).map((dates) =>
+          db.select(EXISTING_TRANSACTION_FIELDS).from(transactions).where(and(
+            eq(transactions.spaceId, spaceId),
+            inArray(transactions.recurrenceSeriesId, [...seriesIds]),
+            inArray(transactions.occurredOn, dates),
+          )))
+      : []),
+  ];
+  const unique = new Map<string, ExistingTransaction>();
+  for (const row of (await Promise.all(queries)).flat()) unique.set(row.id, row as ExistingTransaction);
+  return { existingTransactions: [...unique.values()], existingTransactionAliases: aliases };
 }
 
 async function syncOnce(
@@ -410,9 +535,7 @@ async function syncOnce(
     existingCategories,
     existingAccounts,
     existingSeries,
-    existingTransactions,
     existingCategoryAliases,
-    existingTransactionAliases,
     existingGoals,
   ] = await Promise.all([
       db
@@ -442,41 +565,12 @@ async function syncOnce(
         .where(eq(recurringTransactionSeries.spaceId, spaceId)),
       db
         .select({
-          id: transactions.id,
-          sourceInstallationId: transactions.sourceInstallationId,
-          sourceLocalId: transactions.sourceLocalId,
-          categoryId: transactions.categoryId,
-          moneyAccountId: transactions.moneyAccountId,
-          type: transactions.type,
-          amountMinor: transactions.amountMinor,
-          currency: transactions.currency,
-          title: transactions.title,
-          occurredOn: transactions.occurredOn,
-          note: transactions.note,
-          recurrence: transactions.recurrence,
-          recurrenceGroupId: transactions.recurrenceGroupId,
-          recurrenceSeriesId: transactions.recurrenceSeriesId,
-          isArchived: transactions.isArchived,
-          accountingAmountMinorUsd: transactions.accountingAmountMinorUsd,
-        })
-        .from(transactions)
-        .where(eq(transactions.spaceId, spaceId)),
-      db
-        .select({
           sourceInstallationId: categoryAliases.sourceInstallationId,
           sourceLocalId: categoryAliases.sourceLocalId,
           categoryId: categoryAliases.categoryId,
         })
         .from(categoryAliases)
         .where(eq(categoryAliases.spaceId, spaceId)),
-      db
-        .select({
-          sourceInstallationId: transactionAliases.sourceInstallationId,
-          sourceLocalId: transactionAliases.sourceLocalId,
-          transactionId: transactionAliases.transactionId,
-        })
-        .from(transactionAliases)
-        .where(eq(transactionAliases.spaceId, spaceId)),
       db
         .select({
           id: savingsGoals.id,
@@ -492,18 +586,6 @@ async function syncOnce(
   const accountIds = resolveIds(existingAccounts, moneyAccountRows, installationId);
   const seriesIds = resolveIds(existingSeries, payload.recurringSeries, installationId);
   const goalIds = resolveIds(existingGoals, payload.savingsGoals, installationId);
-
-  // La selección de CUSTOM no vive en `transactions`: solo existe en la fila
-  // congelada. Se lee exclusivamente para conservarla cuando el cliente no
-  // manda `customRateId`; nunca se devuelve a otro miembro del espacio.
-  const existingReferenceRates = existingTransactions.length
-    ? await db.select().from(transactionReferenceRates).where(inArray(transactionReferenceRates.transactionId, existingTransactions.map((row) => row.id)))
-    : [];
-  const referenceRatesByTransaction = new Map<string, typeof existingReferenceRates>();
-  for (const rate of existingReferenceRates) {
-    const list = referenceRatesByTransaction.get(rate.transactionId);
-    if (list) list.push(rate); else referenceRatesByTransaction.set(rate.transactionId, [rate]);
-  }
 
   // Una referencia puede apuntar a una fila que ya vive en el servidor y que no
   // viaja en este lote: por eso el mapa se completa con lo ya existente.
@@ -523,18 +605,40 @@ async function syncOnce(
   const knownGoals = referenceMap(goalIds, existingGoals);
 
   const now = new Date();
+  const { existingTransactions, existingTransactionAliases } = await loadBatchTransactions(
+    db,
+    spaceId,
+    installationId,
+    payload.transactions,
+    knownSeries,
+    now.toISOString().slice(0, 10),
+  );
   const transactionIds = resolveTransactionIds(
-    existingTransactions as ExistingTransaction[],
+    existingTransactions,
     existingTransactionAliases,
     payload.transactions,
     installationId,
     knownSeries,
     now.toISOString().slice(0, 10),
   );
+  const existingTransactionById = new Map(
+    existingTransactions.map((transaction) => [transaction.id, transaction]),
+  );
+  // La selección de CUSTOM no vive en `transactions`: solo existe en la fila
+  // congelada. Se lee exclusivamente para conservarla cuando el cliente no
+  // manda `customRateId`; nunca se devuelve a otro miembro del espacio.
+  const existingReferenceRates = (
+    await Promise.all(
+      chunk([...existingTransactionById.keys()], QUERY_CHUNK).map((ids) =>
+        db.select().from(transactionReferenceRates).where(inArray(transactionReferenceRates.transactionId, ids))),
+    )
+  ).flat();
+  const referenceRatesByTransaction = new Map<string, typeof existingReferenceRates>();
+  for (const rate of existingReferenceRates) {
+    const list = referenceRatesByTransaction.get(rate.transactionId);
+    if (list) list.push(rate); else referenceRatesByTransaction.set(rate.transactionId, [rate]);
+  }
   if (space.countryCode === "VE") {
-    const existingTransactionById = new Map(
-      existingTransactions.map((transaction) => [transaction.id, transaction]),
-    );
     for (const [index, transaction] of payload.transactions.entries()) {
       if (transaction.currency === "USD" || transaction.currency === "VES") continue;
       const id = transactionIds.get(text(transaction.id));
@@ -605,6 +709,9 @@ async function syncOnce(
     const updatedAt = date(row.updatedAt, now);
     const isArchived = Boolean(row.isArchived);
     const current = versionIsCurrent(categories, id, spaceId, updatedAt);
+    // Ausente ≠ `null`, como `occurredTime`: sin la clave (app anterior) se
+    // conserva la nota guardada; `null` o "" la quitan.
+    const hasNote = Object.prototype.hasOwnProperty.call(row, "note");
 
     upsertParent(
       "categories",
@@ -625,6 +732,7 @@ async function syncOnce(
           createdBy: userId,
           isDefault: Boolean(row.isDefault),
           templateKey: stringOrNull(row.templateKey),
+          note: hasNote ? stringOrNull(row.note) : null,
           ...source(localId),
           isArchived,
           archivedAt: isArchived ? updatedAt : null,
@@ -640,6 +748,7 @@ async function syncOnce(
             createdBy: sql`COALESCE(${categories.createdBy}, excluded.created_by)`,
             isDefault: sql`excluded.is_default`,
             templateKey: sql`excluded.template_key`,
+            ...(hasNote ? { note: sql`excluded.note` } : {}),
             sourceInstallationId: sql`excluded.source_installation_id`,
             sourceLocalId: sql`excluded.source_local_id`,
             isArchived: sql`excluded.is_archived`,
@@ -912,6 +1021,8 @@ async function syncOnce(
   // Movimientos que conservan sus tasas porque su importe no cambió; ver
   // `monetaryFieldsUnchanged` más abajo.
   const preservedRateIds = new Set<string>();
+  // Las filas del mismo día comparten la lectura de tasas.
+  const rateCache: MovementRateCache = new Map();
   for (const [transactionIndex, row] of payload.transactions.entries()) {
     const localId = text(row.id);
     const id = transactionIds.get(localId)!;
@@ -932,21 +1043,28 @@ async function syncOnce(
     const amountMinor = BigInt(Math.max(1, rawAmount));
     const occurredOn = dateOnly(row.occurredOn, now.toISOString().slice(0, 10));
     const currency = text(row.currency);
-    const existing = existingTransactions.find((transaction) => transaction.id === id) as ExistingTransaction | undefined;
+    const existing = existingTransactionById.get(id);
     const hasCustomRateId = Object.prototype.hasOwnProperty.call(row, "customRateId");
-    const customRateId = hasCustomRateId ? customRateIdValue(row.customRateId) : existingCustomRateId(referenceRatesByTransaction.get(id));
+    const storedCustomRateId = existingCustomRateId(referenceRatesByTransaction.get(id)) ?? null;
+    const customRateId = hasCustomRateId ? customRateIdValue(row.customRateId) : storedCustomRateId;
     if (hasCustomRateId && customRateId === undefined) {
       throw syncIssue("INVALID_SYNC_PAYLOAD", ["transactions", transactionIndex, "customRateId"], "INVALID_UUID", row, "transaction");
     }
+    const veLedger = creatorCountryCode === "VE" && (currency === "USD" || currency === "VES");
 
     // Una creación siempre necesita cálculo. En updates solo cambia la
-    // congelación ante campos monetarios o la elección explícita de CUSTOM;
-    // título, nota, categoría, cuenta y tipo preservan las filas existentes.
+    // congelación ante campos monetarios o un cambio real de CUSTOM; título,
+    // nota, categoría, cuenta y tipo preservan las filas existentes. La app
+    // envía `customRateId: null` en todos los movimientos: eso no es un
+    // cambio si el movimiento ya no tenía tasa personalizada. Un movimiento VES
+    // sin equivalencia USD (anterior al libro contable) sí se completa.
     const regenerate = !existing ||
-      existing.amountMinor !== amountMinor || existing.currency !== currency || existing.occurredOn !== occurredOn || hasCustomRateId;
+      existing.amountMinor !== amountMinor || existing.currency !== currency || existing.occurredOn !== occurredOn ||
+      (hasCustomRateId && customRateId !== storedCustomRateId) ||
+      (veLedger && currency === "VES" && existing.accountingAmountMinorUsd === null);
     let snapshot: MovementSnapshot | null = null;
-    if (regenerate && creatorCountryCode === "VE" && (currency === "USD" || currency === "VES")) {
-      const result = await buildMovementSnapshot(db, { userId, amountMinor, currency, customRateId });
+    if (regenerate && veLedger) {
+      const result = await buildMovementSnapshot(db, { userId, amountMinor, currency, customRateId, occurredOn, rateCache });
       if (result.error) throw new Error(result.error);
       snapshot = result.snapshot;
     }
@@ -1156,6 +1274,9 @@ async function syncOnce(
       recurringSeriesCount: payload.recurringSeries.length,
       savingsGoalCount: payload.savingsGoals.length,
       transactionCount: payload.transactions.length,
+      ...(payload.categories.length
+        ? { categories: payload.categories.map((row) => ({ localId: text(row.id), remoteId: categoryIds.get(text(row.id))! })) }
+        : {}),
       ...(syncedTransactions.length ? { transactions: syncedTransactions } : {}),
       ...(conflicts.length ? { conflicts } : {}),
     },
@@ -1336,8 +1457,13 @@ function validateSyncedSavingsGoal(row: Row, index: number): void {
 function validateSyncedCategory(row: Row, index: number): void {
   assertAllowedFields(row, index, "categories", "category", [
     "id", "remoteId", "name", "icon", "colorToken", "budgetMinor", "budgets",
-    "isDefault", "templateKey", "isArchived", "createdAt", "updatedAt", "createdBy",
+    "isDefault", "templateKey", "isArchived", "createdAt", "updatedAt", "createdBy", "note",
   ]);
+  // Opcional: una app anterior no la envía. Mal formada no es "campo
+  // desconocido" (`FIELD_NOT_ALLOWED`), que la app usa para dejar de enviarla.
+  if (Object.prototype.hasOwnProperty.call(row, "note") && row.note !== null && typeof row.note !== "string") {
+    throw syncIssue("INVALID_SYNC_PAYLOAD", ["categories", index, "note"], "EXPECTED_STRING_OR_NULL", row, "category");
+  }
   requiredText(row.name, ["categories", index, "name"], row, "category");
   requiredBoolean(row.isDefault, ["categories", index, "isDefault"], row, "category");
   requiredBoolean(row.isArchived, ["categories", index, "isArchived"], row, "category");
@@ -1651,11 +1777,15 @@ function isTimeOfDay(value: unknown): value is string {
 }
 
 function text(value: unknown) {
-  return typeof value === "string" && value.trim() ? value.trim() : "";
+  if (typeof value !== "string") return "";
+  const clean = withoutNul(value).trim();
+  return clean ? clean : "";
 }
 
 function stringOrNull(value: unknown) {
-  return typeof value === "string" && value.length > 0 ? value : null;
+  if (typeof value !== "string") return null;
+  const clean = withoutNul(value);
+  return clean.length > 0 ? clean : null;
 }
 
 function integer(value: unknown) {

@@ -115,6 +115,7 @@ async function venezuelaSnapshot(
     userId: series.created_by,
     amountMinor: BigInt(series.amount_minor),
     currency: series.currency,
+    occurredOn: series.next_occurrence_on,
   });
   return built.snapshot ? { snapshot: built.snapshot, unavailable: false } : { snapshot: null, unavailable: true };
 }

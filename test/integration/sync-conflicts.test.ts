@@ -484,3 +484,48 @@ describe("sync conflicts: space isolation with two users", () => {
     expect(cat?.spaceId).toBe(owner.spaceId);
   });
 });
+
+describe("sync: category note and canonical category ids", () => {
+  it("round-trips the note to another device; absent keeps it and null clears it", async () => {
+    const { userId, spaceId } = await sharedSpace("category-note");
+    await push(spaceId, userId, { categories: [category(CAT(30), T1, { note: "Solo mercado del mes" })] });
+    expect((await buildSnapshot(db, userId)).categories.find((row) => row.id === CAT(30))?.note).toBe("Solo mercado del mes");
+
+    // Una app anterior no envía la clave: la nota guardada se conserva.
+    await push(spaceId, userId, { categories: [category(CAT(30), T2, { name: "Mercado" })] });
+    const [kept] = await db.select({ name: categories.name, note: categories.note }).from(categories).where(eq(categories.id, CAT(30)));
+    expect(kept).toEqual({ name: "Mercado", note: "Solo mercado del mes" });
+
+    await push(spaceId, userId, { categories: [category(CAT(30), T3, { note: null })] });
+    const [cleared] = await db.select({ note: categories.note }).from(categories).where(eq(categories.id, CAT(30)));
+    expect(cleared?.note).toBeNull();
+  });
+
+  it("returns the merged remote id when two devices create the same template category", async () => {
+    const { userId, spaceId } = await sharedSpace("category-template-merge");
+    const first = await push(spaceId, userId, { categories: [category(CAT(31), T1, { templateKey: "savings" })] });
+    expect(first.categories).toEqual([{ localId: CAT(31), remoteId: CAT(31) }]);
+
+    const second = await push(spaceId, userId, {
+      installationId: "install-B",
+      categories: [category("local-savings-B", T2, { remoteId: null, templateKey: "savings" })],
+    });
+    expect(second.categories).toEqual([{ localId: "local-savings-B", remoteId: CAT(31) }]);
+    expect(await db.select().from(categories).where(and(eq(categories.spaceId, spaceId), eq(categories.templateKey, "savings")))).toHaveLength(1);
+  });
+});
+
+describe("sync: control characters", () => {
+  it("stores a title and note with NUL characters cleaned instead of failing the batch", async () => {
+    const { userId, spaceId } = await sharedSpace("nul-text");
+    const result = await push(spaceId, userId, {
+      categories: [category(CAT(40), T1, { name: "Merca\u0000do", note: "a\u0000b" })],
+      transactions: [transaction(TX(40), CAT(40), T1, { title: "Compra\u0000 EUR", note: "\u0000" })],
+    });
+    expect(result.transactions?.[0]).toMatchObject({ applied: true });
+    const [tx] = await db.select({ title: transactions.title, note: transactions.note }).from(transactions).where(eq(transactions.id, TX(40)));
+    expect(tx).toEqual({ title: "Compra EUR", note: null });
+    const [cat] = await db.select({ name: categories.name, note: categories.note }).from(categories).where(eq(categories.id, CAT(40)));
+    expect(cat).toEqual({ name: "Mercado", note: "ab" });
+  });
+});

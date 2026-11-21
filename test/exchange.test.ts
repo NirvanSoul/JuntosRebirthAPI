@@ -68,11 +68,11 @@ describe("Exchange routes", () => {
       body: JSON.stringify({ countryCode: "VE", amount: "10000", currency: "VES" }),
     }, bindings);
     expect(response.status).toBe(200);
-    expect(deps.previewConversion).toHaveBeenCalledWith(expect.anything(), { amount: "10000", currency: "VES" });
+    expect(deps.previewConversion).toHaveBeenCalledWith(expect.anything(), { amount: "10000", currency: "VES", occurredOn: null });
     await expect(response.json()).resolves.toEqual({ data: preview });
   });
 
-  it("POST /v1/exchange/preview accepts the movement date sent when editing an old movement", async () => {
+  it("POST /v1/exchange/preview uses the movement date sent when editing an old movement", async () => {
     const { testApp, deps } = setup({ previewConversion: vi.fn().mockResolvedValue({}) });
     const response = await testApp.request("/v1/exchange/preview", {
       method: "POST",
@@ -85,7 +85,7 @@ describe("Exchange routes", () => {
       }),
     }, bindings);
     expect(response.status).toBe(200);
-    expect(deps.previewConversion).toHaveBeenCalledWith(expect.anything(), { amount: "10000.00", currency: "VES" });
+    expect(deps.previewConversion).toHaveBeenCalledWith(expect.anything(), { amount: "10000.00", currency: "VES", occurredOn: "2026-08-15" });
   });
 
   it.each([

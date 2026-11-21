@@ -47,6 +47,7 @@ export type SnapshotCategory = {
   createdBy: string | null;
   isDefault: boolean;
   templateKey: string | null;
+  note: string | null;
   isArchived: boolean;
   createdAt: Date;
   updatedAt: Date;
@@ -229,6 +230,7 @@ async function readDeltaCollections(db: Database, spaceIds: string[], since: Dat
         createdBy: categories.createdBy,
         isDefault: categories.isDefault,
         templateKey: categories.templateKey,
+        note: categories.note,
         isArchived: categories.isArchived,
         createdAt: categories.createdAt,
         updatedAt: categories.updatedAt,
@@ -473,6 +475,7 @@ export async function buildSnapshot(db: Database, userId: string): Promise<Snaps
           createdBy: categories.createdBy,
           isDefault: categories.isDefault,
           templateKey: categories.templateKey,
+          note: categories.note,
           isArchived: categories.isArchived,
           createdAt: categories.createdAt,
           updatedAt: categories.updatedAt,

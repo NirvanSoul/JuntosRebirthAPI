@@ -172,6 +172,7 @@ export async function createTransaction(
         amountMinor: input.amountMinor,
         currency: input.currency,
         customRateId,
+        occurredOn: input.occurredOn,
       })
     : { snapshot: null as MovementSnapshot | null };
 
@@ -238,7 +239,13 @@ export async function updateTransaction(
     const amountMinor = input.amountMinor ?? current.amountMinor;
     const currency = input.currency ?? current.currency;
     const snapshotResult = shouldAttemptSnapshot(currency, input.creatorCountryCode)
-      ? await buildMovementSnapshot(db, { userId: input.userId, amountMinor, currency, customRateId: input.customRateId })
+      ? await buildMovementSnapshot(db, {
+          userId: input.userId,
+          amountMinor,
+          currency,
+          customRateId: input.customRateId,
+          occurredOn: input.occurredOn ?? current.occurredOn,
+        })
       : { snapshot: null as MovementSnapshot | null };
     if (snapshotResult.error) return { transaction: null, error: snapshotResult.error };
     const snapshot = snapshotResult.snapshot;

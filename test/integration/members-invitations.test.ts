@@ -13,7 +13,17 @@ import {
   revokeInvitation,
 } from "../../src/services/invitations";
 import { leaveSpace, listMembers, removeMember, setMemberRole } from "../../src/services/members";
-import { spaceInvitations, spaceMembers, spaces, user } from "../../src/db/schema";
+import {
+  customExchangeRates,
+  importBatches,
+  merchantFeedbackAggregates,
+  merchantFeedbackVotes,
+  session,
+  spaceInvitations,
+  spaceMembers,
+  spaces,
+  user,
+} from "../../src/db/schema";
 import pg from "pg";
 import { deleteAccount, deleteAccountData } from "../../src/services/account-lifecycle";
 import { cleanupTestUsers, createTestUser, databaseUrlForEngine, registerTestUser, testDb, TEST_USER_PREFIX } from "./harness";
@@ -620,6 +630,55 @@ describe("account deletion keeps shared spaces governable", () => {
     const roles = await rolesOf(space.id);
     expect(roles.find((row) => row.userId === partner.userId)?.role).toBe("owner");
     expect(roles.filter((row) => row.role === "owner")).toHaveLength(1);
+  });
+});
+
+describe("erasing my data removes what lives outside the spaces", () => {
+  it("deletes custom rates, imports in shared spaces, merchant votes and other sessions", async () => {
+    const { owner, partner, space } = await spaceWithPartner("erase-extra");
+    const merchant = `erase-extra-merchant-${Date.now()}`;
+    const now = new Date();
+    const later = new Date(Date.now() + 3600_000);
+    await db.insert(customExchangeRates).values({ userId: owner.userId, countryCode: "VE", name: "Mía", baseCurrency: "USD", quoteCurrency: "VES", rate: "50" });
+    await db.insert(importBatches).values({ userId: owner.userId, spaceId: space.id, sourceType: "csv", status: "needs_review" });
+    await db.insert(merchantFeedbackVotes).values([
+      { userId: owner.userId, countryCode: "VE", normalizedMerchant: merchant, canonicalCategoryKey: "groceries", confirmations: 2 },
+      { userId: partner.userId, countryCode: "VE", normalizedMerchant: merchant, canonicalCategoryKey: "groceries", confirmations: 1 },
+    ]);
+    await db.insert(merchantFeedbackAggregates).values({ countryCode: "VE", normalizedMerchant: merchant, canonicalCategoryKey: "groceries", uniqueUsers: 2, totalConfirmations: 3 });
+    await db.insert(session).values([
+      { id: `${owner.userId}-current`, token: `${owner.userId}-current`, userId: owner.userId, expiresAt: later, createdAt: now, updatedAt: now },
+      { id: `${owner.userId}-other`, token: `${owner.userId}-other`, userId: owner.userId, expiresAt: later, createdAt: now, updatedAt: now },
+      { id: `${partner.userId}-s`, token: `${partner.userId}-s`, userId: partner.userId, expiresAt: later, createdAt: now, updatedAt: now },
+    ]);
+
+    await deleteAccountData(db, owner.userId, { keepSessionId: `${owner.userId}-current` });
+
+    expect(await db.select().from(customExchangeRates).where(eq(customExchangeRates.userId, owner.userId))).toEqual([]);
+    // El espacio compartido sobrevive para la pareja; la importación de la persona no.
+    expect(await db.select().from(spaces).where(eq(spaces.id, space.id))).toHaveLength(1);
+    expect(await db.select().from(importBatches).where(eq(importBatches.userId, owner.userId))).toEqual([]);
+    expect(await db.select().from(merchantFeedbackVotes).where(eq(merchantFeedbackVotes.userId, owner.userId))).toEqual([]);
+    const [aggregate] = await db.select().from(merchantFeedbackAggregates).where(eq(merchantFeedbackAggregates.normalizedMerchant, merchant));
+    expect(aggregate).toMatchObject({ uniqueUsers: 1, totalConfirmations: 1 });
+    // Otro dispositivo queda fuera (401); el que pidió el borrado sigue dentro.
+    const sessions = await db.select({ id: session.id }).from(session).where(eq(session.userId, owner.userId));
+    expect(sessions.map((row) => row.id)).toEqual([`${owner.userId}-current`]);
+    expect(await db.select().from(session).where(eq(session.userId, partner.userId))).toHaveLength(1);
+
+    await db.delete(merchantFeedbackVotes).where(eq(merchantFeedbackVotes.normalizedMerchant, merchant));
+    await db.delete(merchantFeedbackAggregates).where(eq(merchantFeedbackAggregates.normalizedMerchant, merchant));
+  });
+
+  it("drops an aggregate whose only voter erases their data", async () => {
+    const owner = await person("erase-sole-voter");
+    const merchant = `erase-sole-merchant-${Date.now()}`;
+    await db.insert(merchantFeedbackVotes).values({ userId: owner.userId, countryCode: "VE", normalizedMerchant: merchant, canonicalCategoryKey: "fuel", confirmations: 1 });
+    await db.insert(merchantFeedbackAggregates).values({ countryCode: "VE", normalizedMerchant: merchant, canonicalCategoryKey: "fuel", uniqueUsers: 1, totalConfirmations: 1 });
+
+    await deleteAccountData(db, owner.userId);
+
+    expect(await db.select().from(merchantFeedbackAggregates).where(eq(merchantFeedbackAggregates.normalizedMerchant, merchant))).toEqual([]);
   });
 });
 

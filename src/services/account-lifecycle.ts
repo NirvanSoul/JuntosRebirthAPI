@@ -150,14 +150,49 @@ export async function deleteAccount(db: Database, userId: string): Promise<void>
 }
 
 /**
+ * Retira los votos de categoría de comercio de la persona y descuenta su
+ * aportación de los agregados. Va antes que el borrado de los votos, que
+ * ocurre en la sentencia siguiente del mismo batch; una clave que se queda sin
+ * votantes se borra al final.
+ */
+function withdrawMerchantFeedback(db: Database, userId: string) {
+  return [
+    db.execute(sql`
+      UPDATE merchant_feedback_aggregates a
+         SET unique_users = greatest(a.unique_users - 1, 0),
+             total_confirmations = greatest(a.total_confirmations - v.confirmations, 0),
+             updated_at = now()
+        FROM merchant_feedback_votes v
+       WHERE v.user_id = ${userId}
+         AND a.country_code = v.country_code
+         AND a.normalized_merchant = v.normalized_merchant
+         AND a.canonical_category_key = v.canonical_category_key`),
+    db.execute(sql`DELETE FROM merchant_feedback_votes WHERE user_id = ${userId}`),
+    db.execute(sql`DELETE FROM merchant_feedback_aggregates WHERE unique_users <= 0`),
+  ] as const;
+}
+
+/**
  * Elimina la información financiera y de perfil de una persona sin borrar sus
  * credenciales. Los espacios compartidos y su historial sobreviven para la
  * otra persona; se retira la membresía y se anonimiza la autoría del usuario
  * para que no vuelva a asociarse a un perfil que se recreará en el próximo
  * inicio de sesión.
+ *
+ * También desaparece lo que la persona guardó fuera de los espacios (tasas
+ * personalizadas, importaciones y reglas aprendidas, también las de espacios
+ * compartidos, votos de comercio) y se cierran sus demás sesiones: otro
+ * dispositivo con la sesión abierta seguiría descargando y subiendo datos.
+ * `keepSessionId` es la sesión que pidió el borrado, que sigue válida para
+ * volver a hacer bootstrap.
  */
-export async function deleteAccountData(db: Database, userId: string): Promise<void> {
-  await db.batch([...handOverOwnership(db, userId), db.execute(sql`
+export async function deleteAccountData(
+  db: Database,
+  userId: string,
+  options: { keepSessionId?: string | null } = {},
+): Promise<void> {
+  const keepSessionId = options.keepSessionId ?? null;
+  await db.batch([...handOverOwnership(db, userId), ...withdrawMerchantFeedback(db, userId), db.execute(sql`
     WITH memberships AS (
       SELECT space_id FROM space_members WHERE user_id = ${userId}
     ), abandoned AS (
@@ -222,6 +257,22 @@ export async function deleteAccountData(db: Database, userId: string): Promise<v
       RETURNING id
     ), removed_acceptances AS (
       DELETE FROM legal_acceptances WHERE user_id = ${userId}
+      RETURNING id
+    ), removed_custom_rates AS (
+      -- Las tasas ya congeladas en movimientos se conservan: la FK las deja
+      -- sin custom_rate_id (ON DELETE SET NULL).
+      DELETE FROM custom_exchange_rates WHERE user_id = ${userId}
+      RETURNING id
+    ), removed_imports AS (
+      DELETE FROM import_batches WHERE user_id = ${userId}
+      RETURNING id
+    ), removed_merchant_rules AS (
+      DELETE FROM user_merchant_rules WHERE user_id = ${userId}
+      RETURNING id
+    ), removed_sessions AS (
+      DELETE FROM session
+       WHERE user_id = ${userId}
+         AND (${keepSessionId}::text IS NULL OR id <> ${keepSessionId}::text)
       RETURNING id
     )
     DELETE FROM user_push_tokens WHERE user_id = ${userId}

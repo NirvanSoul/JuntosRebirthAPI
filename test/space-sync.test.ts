@@ -909,6 +909,11 @@ describe("space bulk sync", () => {
       recurringSeriesCount: 0,
       savingsGoalCount: 0,
       transactionCount: 0,
+      categories: [
+        { localId: "22222222-2222-4222-8222-222222222222", remoteId: "22222222-2222-4222-8222-222222222222" },
+        // "b" no es un UUID: el servidor le asigna uno.
+        { localId: "b", remoteId: expect.stringMatching(/^[0-9a-f-]{36}$/) },
+      ],
     });
   });
 

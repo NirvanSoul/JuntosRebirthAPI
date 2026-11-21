@@ -87,6 +87,15 @@ healthRoute.get("/health/db", async (c) => {
           WHERE table_schema = 'public'
             AND table_name = 'transactions'
             AND column_name = 'savings_goal_id'
+        )
+        -- Migración 0038: nota de la categoría. Sin ella cada sync con
+        -- categorías falla (el upsert escribe la columna).
+        AND EXISTS (
+          SELECT 1
+          FROM information_schema.columns
+          WHERE table_schema = 'public'
+            AND table_name = 'categories'
+            AND column_name = 'note'
         ) AS schema_current
     `);
     const rows = Array.isArray(result) ? result : result.rows;

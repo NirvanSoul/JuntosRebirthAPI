@@ -206,7 +206,7 @@ describe("account export and deletion", () => {
     const response = await app.request("/v1/me/data", deleteData("DELETE_MY_DATA"), env);
     expect(response.status).toBe(204);
     expect(order).toEqual(["avatar", "data"]);
-    expect(deps.deleteAccountData).toHaveBeenCalledWith(expect.anything(), "user-1");
+    expect(deps.deleteAccountData).toHaveBeenCalledWith(expect.anything(), "user-1", { keepSessionId: null });
     expect(deps.deleteAccount).not.toHaveBeenCalled();
   });
 });

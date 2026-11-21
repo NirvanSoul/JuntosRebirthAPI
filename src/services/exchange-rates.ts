@@ -1,11 +1,11 @@
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, isNotNull, lte } from "drizzle-orm";
 import { logFailure } from "../lib/log";
 import type { Database } from "../db/client";
-import { customExchangeRates, exchangeRateSnapshots } from "../db/schema";
+import { customExchangeRates, exchangeRateSnapshots, venezuelaDailyRates } from "../db/schema";
 import { convertMinorAmount, fromMinorUnits, toMinorUnits } from "../lib/decimal";
 import { addDaysToDateString, isWithinVenezuelaPublishWindow, veDateString, veMidnightUtc } from "../lib/venezuela-time";
 import { VenezuelaRateService, type VenezuelaRate } from "./rates/venezuela";
-import { getCurrentUsdtRate, type CurrentUsdtRate } from "./venezuela-rate-history";
+import { getCurrentUsdtRate, getRatesAt, type CurrentUsdtRate } from "./venezuela-rate-history";
 
 type ReferenceAsset = "USD" | "EUR";
 type SnapshotRow = typeof exchangeRateSnapshots.$inferSelect;
@@ -251,7 +251,89 @@ async function getCurrentUsdtRateSafely(db: Database): Promise<CurrentUsdtRate |
   }
 }
 
-export type PreviewInput = { amount: string; currency: "VES" | "USD" };
+/** Una tasa BCV/EURO lista para congelar en un movimiento. */
+type FrozenRate = { rate: string; rateSnapshotId: string | null; observedAt: Date };
+export type MovementRates = {
+  usd: FrozenRate;
+  eur: FrozenRate;
+  /** Día de Venezuela cuya publicación BCV se usó, o `null` si es la vigente ahora. */
+  effectiveDate: string | null;
+};
+
+/**
+ * Cache de tasas para un mismo lote: muchas filas del mismo día no repiten
+ * las consultas (ni, en el peor caso, la llamada al proveedor). Guarda la
+ * promesa para que filas consecutivas compartan una lectura en curso.
+ */
+export type MovementRateCache = Map<string, Promise<MovementRates>>;
+
+/**
+ * Tasas con las que se congela un movimiento de fecha `occurredOn`:
+ *
+ * - Hoy, futuro o sin fecha: la vigente ahora (`resolveRates`), como siempre.
+ * - Un día pasado: la publicación BCV más reciente con `rate_date <=
+ *   occurredOn` del historial diario (los fines de semana y feriados rige la
+ *   del último día hábil). Es la misma regla que `/v1/exchange/rates/at`.
+ * - Un día pasado sin historial (tabla vacía o anterior a la copia): se usa la
+ *   vigente. Rechazar bloquearía todo el lote del espacio por un dato que la
+ *   persona no puede corregir.
+ */
+export async function resolveMovementRates(
+  db: Database,
+  occurredOn: string | null | undefined,
+  venezuelaRateService: VenezuelaRateService = new VenezuelaRateService(),
+  cache?: MovementRateCache,
+): Promise<MovementRates> {
+  const today = veDateString(new Date());
+  const historical = occurredOn && occurredOn < today ? occurredOn : null;
+  const key = historical ?? "current";
+  const cached = cache?.get(key);
+  if (cached) return cached;
+  const pending = loadMovementRates(db, historical, venezuelaRateService);
+  cache?.set(key, pending);
+  // Un fallo no se queda en la cache: otra fila del lote puede reintentarlo.
+  pending.catch(() => cache?.delete(key));
+  return pending;
+}
+
+async function loadMovementRates(
+  db: Database,
+  historical: string | null,
+  venezuelaRateService: VenezuelaRateService,
+): Promise<MovementRates> {
+  if (historical) {
+    const [row] = await db
+      .select({ rateDate: venezuelaDailyRates.rateDate, bcvUsd: venezuelaDailyRates.bcvUsd, bcvEur: venezuelaDailyRates.bcvEur })
+      .from(venezuelaDailyRates)
+      .where(and(
+        isNotNull(venezuelaDailyRates.bcvUsd),
+        isNotNull(venezuelaDailyRates.bcvEur),
+        lte(venezuelaDailyRates.rateDate, historical),
+      ))
+      .orderBy(desc(venezuelaDailyRates.rateDate))
+      .limit(1);
+    if (row?.bcvUsd && row.bcvEur) {
+      const observedAt = veMidnightUtc(row.rateDate);
+      return {
+        usd: { rate: row.bcvUsd, rateSnapshotId: null, observedAt },
+        eur: { rate: row.bcvEur, rateSnapshotId: null, observedAt },
+        effectiveDate: row.rateDate,
+      };
+    }
+    logFailure("venezuela.movement_rate_history_missing", new Error("NO_BCV_HISTORY_FOR_DATE"));
+  }
+
+  const { byAsset } = await resolveRates(db, "VE", venezuelaRateService);
+  const usd = byAsset.get("USD")!;
+  const eur = byAsset.get("EUR")!;
+  return {
+    usd: { rate: usd.rate, rateSnapshotId: usd.id, observedAt: usd.observedAt },
+    eur: { rate: eur.rate, rateSnapshotId: eur.id, observedAt: eur.observedAt },
+    effectiveDate: null,
+  };
+}
+
+export type PreviewInput = { amount: string; currency: "VES" | "USD"; occurredOn?: string | null };
 export type PreviewResult = {
   input: { amount: string; currency: string };
   conversions: {
@@ -261,35 +343,76 @@ export type PreviewResult = {
     USDT: { amount: string; currency: "USDT" | "VES"; rate: string } | null;
   };
   ratesUpdatedAt: string;
+  /**
+   * Día cuya publicación BCV se usó cuando `occurredOn` es un día pasado con
+   * historial; `null` si son las tasas vigentes. Es la misma tasa que se
+   * congelará al guardar el movimiento.
+   */
+  effectiveDate: string | null;
 };
 
 export async function previewConversion(db: Database, input: PreviewInput): Promise<PreviewResult> {
-  const current = await getCurrentRates(db, "VE");
   const amountMinor = toMinorUnits(input.amount);
+  const historical = input.occurredOn && input.occurredOn < veDateString(new Date()) ? input.occurredOn : null;
+
+  let bcvRate: string;
+  let euroRate: string;
+  let usdtRate: string | null;
+  let ratesUpdatedAt: string;
+  let effectiveDate: string | null = null;
+
+  const frozen = historical ? await resolveMovementRatesOrUnavailable(db, historical) : null;
+  if (frozen?.effectiveDate) {
+    // Mismo cálculo que el snapshot que se congelará al guardar.
+    const at = await getRatesAt(db, historical!, null).catch((error) => {
+      logFailure("venezuela.preview_usdt_at", error);
+      return null;
+    });
+    bcvRate = frozen.usd.rate;
+    euroRate = frozen.eur.rate;
+    usdtRate = at?.usdt?.rate ?? null;
+    ratesUpdatedAt = frozen.usd.observedAt.toISOString();
+    effectiveDate = frozen.effectiveDate;
+  } else {
+    const current = await getCurrentRates(db, "VE");
+    bcvRate = current.rates.BCV.rate;
+    euroRate = current.rates.EURO.rate;
+    usdtRate = current.rates.USDT?.rate ?? null;
+    ratesUpdatedAt = current.ratesUpdatedAt;
+  }
 
   const displayCurrency = input.currency === "VES" ? "USD" : "VES";
   const direction = input.currency === "VES" ? "divide" : "multiply";
   // En el preview EURO es la referencia de valoración USD/VES elegida por
   // el producto. Se aplica directamente al importe original, sin cruzar
   // primero por BCV ni convertir a euros europeos.
-  const bcvAmountMinor = convertMinorAmount(amountMinor, current.rates.BCV.rate, direction);
-  const euroAmountMinor = convertMinorAmount(amountMinor, current.rates.EURO.rate, direction);
+  const bcvAmountMinor = convertMinorAmount(amountMinor, bcvRate, direction);
+  const euroAmountMinor = convertMinorAmount(amountMinor, euroRate, direction);
 
   return {
     input: { amount: input.amount, currency: input.currency },
     conversions: {
-      BCV: { amount: fromMinorUnits(bcvAmountMinor), currency: displayCurrency, rate: current.rates.BCV.rate },
-      EURO: { amount: fromMinorUnits(euroAmountMinor), currency: displayCurrency, rate: current.rates.EURO.rate },
-      USDT: current.rates.USDT
+      BCV: { amount: fromMinorUnits(bcvAmountMinor), currency: displayCurrency, rate: bcvRate },
+      EURO: { amount: fromMinorUnits(euroAmountMinor), currency: displayCurrency, rate: euroRate },
+      USDT: usdtRate
         ? {
-            amount: fromMinorUnits(convertMinorAmount(amountMinor, current.rates.USDT.rate, direction)),
+            amount: fromMinorUnits(convertMinorAmount(amountMinor, usdtRate, direction)),
             currency: input.currency === "VES" ? "USDT" : "VES",
-            rate: current.rates.USDT.rate,
+            rate: usdtRate,
           }
         : null,
     },
-    ratesUpdatedAt: current.ratesUpdatedAt,
+    ratesUpdatedAt,
+    effectiveDate,
   };
+}
+
+async function resolveMovementRatesOrUnavailable(db: Database, occurredOn: string): Promise<MovementRates> {
+  try {
+    return await resolveMovementRates(db, occurredOn);
+  } catch (error) {
+    throw new ExchangeRatesUnavailableError("Exchange rates are unavailable", { cause: error });
+  }
 }
 
 export type MovementSnapshotRow = {
@@ -311,8 +434,8 @@ export type MovementSnapshot = {
 
 /**
  * Congela, en el momento de crear/editar un movimiento, la conversión de su
- * monto usando las tasas BCV/EURO vigentes (y la CUSTOM del usuario si se
- * indicó `customRateId`). Es *best effort*: si el proveedor de tasas falla,
+ * monto usando las tasas BCV/EURO de su fecha (ver `resolveMovementRates`) y
+ * la CUSTOM del usuario si se indicó `customRateId`. Es *best effort*: si el proveedor de tasas falla,
  * el movimiento debe poder crearse igual — nunca debe bloquear el ledger por
  * una caída externa. `error: "CUSTOM_RATE_NOT_FOUND"` es la única falla que
  * el caller debe convertir en un 4xx, porque ahí sí hay un dato inválido en
@@ -320,7 +443,15 @@ export type MovementSnapshot = {
  */
 export async function buildMovementSnapshot(
   db: Database,
-  input: { userId: string; amountMinor: bigint; currency: string; customRateId?: string | null },
+  input: {
+    userId: string;
+    amountMinor: bigint;
+    currency: string;
+    customRateId?: string | null;
+    /** Fecha local del movimiento: un día pasado se congela con la tasa de ese día. */
+    occurredOn?: string | null;
+    rateCache?: MovementRateCache;
+  },
   venezuelaRateService: VenezuelaRateService = new VenezuelaRateService(),
 ): Promise<{ snapshot: MovementSnapshot | null; error?: "CUSTOM_RATE_NOT_FOUND" | "VENEZUELA_RATES_UNAVAILABLE" }> {
   if (input.currency !== "VES" && input.currency !== "USD") return { snapshot: null };
@@ -335,9 +466,9 @@ export async function buildMovementSnapshot(
     customRate = row;
   }
 
-  let resolved: { byAsset: Map<ReferenceAsset, SnapshotRow>; stale: boolean } | null;
+  let resolved: MovementRates | null;
   try {
-    resolved = await resolveRates(db, "VE", venezuelaRateService);
+    resolved = await resolveMovementRates(db, input.occurredOn, venezuelaRateService, input.rateCache);
   } catch (error) {
     logFailure("venezuela.movement_snapshot_rates", error);
     resolved = null;
@@ -347,8 +478,8 @@ export async function buildMovementSnapshot(
   // `accountingAmountMinorUsd` vacío e imposible de agregar correctamente.
   if (!resolved) return { snapshot: null, error: "VENEZUELA_RATES_UNAVAILABLE" };
 
-  const usdSnap = resolved.byAsset.get("USD")!;
-  const eurSnap = resolved.byAsset.get("EUR")!;
+  const usdSnap = resolved.usd;
+  const eurSnap = resolved.eur;
 
   const vesMinor =
     input.currency === "VES" ? input.amountMinor : convertMinorAmount(input.amountMinor, usdSnap.rate, "multiply");
@@ -365,7 +496,7 @@ export async function buildMovementSnapshot(
       referenceAsset: "USD",
       rate: usdSnap.rate,
       convertedAmountMinor: otherAmountMinor,
-      rateSnapshotId: usdSnap.id,
+      rateSnapshotId: usdSnap.rateSnapshotId,
       customRateId: null,
       observedAt: usdSnap.observedAt,
     },
@@ -375,7 +506,7 @@ export async function buildMovementSnapshot(
       referenceAsset: "EUR",
       rate: eurSnap.rate,
       convertedAmountMinor: eurMinor,
-      rateSnapshotId: eurSnap.id,
+      rateSnapshotId: eurSnap.rateSnapshotId,
       customRateId: null,
       observedAt: eurSnap.observedAt,
     },

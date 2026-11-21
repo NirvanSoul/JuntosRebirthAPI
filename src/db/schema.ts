@@ -453,6 +453,8 @@ export const categories = pgTable(
     }),
     isDefault: boolean("is_default").default(false).notNull(),
     templateKey: text("template_key"),
+    /** Nota libre de la categoría (migración 0038). */
+    note: text("note"),
     sourceInstallationId: text("source_installation_id"),
     sourceLocalId: text("source_local_id"),
     isArchived: boolean("is_archived").default(false).notNull(),

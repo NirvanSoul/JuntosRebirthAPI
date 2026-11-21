@@ -102,9 +102,9 @@ function handleUnavailable(c: Parameters<typeof errorResponse>[0], error: unknow
 
 /**
  * `occurredOn`/`occurredAt` son opcionales: la app los envía al crear o editar
- * un movimiento con fecha pasada. Se validan pero todavía no cambian la tasa,
- * porque el snapshot que se congela al guardar también usa las tasas vigentes;
- * si el preview usara las del día, mostraría un monto distinto al guardado.
+ * un movimiento con fecha pasada. `occurredOn` elige las tasas BCV/EURO de ese
+ * día, las mismas que se congelan al guardar (`resolveMovementRates`).
+ * `occurredAt` se valida pero no cambia la tasa: el BCV rige el día completo.
  */
 async function parsePreview(request: Request) {
   const body = await parseBody(request, ["countryCode", "amount", "currency", "occurredOn", "occurredAt"]);
@@ -114,7 +114,8 @@ async function parsePreview(request: Request) {
   if (body.currency !== "VES" && body.currency !== "USD") return null;
   if (body.occurredOn !== undefined && body.occurredOn !== null && !parseIsoDate(body.occurredOn)) return null;
   if (body.occurredAt !== undefined && body.occurredAt !== null && !isIsoInstant(body.occurredAt)) return null;
-  return { amount: body.amount, currency: body.currency } as const;
+  const occurredOn = typeof body.occurredOn === "string" ? parseIsoDate(body.occurredOn) : null;
+  return { amount: body.amount, currency: body.currency, occurredOn } as const;
 }
 
 function isIsoInstant(value: unknown): boolean {
