@@ -285,6 +285,12 @@ export const userProfiles = pgTable("user_profiles", {
   locale: text("locale").default("es").notNull(),
   defaultCurrency: text("default_currency").default("EUR").notNull(),
   countryCode: text("country_code"),
+  /**
+   * Monedas activas, en orden; la primera coincide siempre con
+   * `defaultCurrency` (CHECK `user_profiles_currency_preferences_check`).
+   * NULL = la persona aún no las ha guardado desde la app.
+   */
+  currencyPreferences: text("currency_preferences").array(),
   personalSpaceId: uuid("personal_space_id").references(() => spaces.id, {
     onDelete: "set null",
   }),

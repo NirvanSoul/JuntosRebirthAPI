@@ -59,7 +59,12 @@ describe("profile country persistence against PostgreSQL", () => {
     expect((await db.select().from(spaces).where(eq(spaces.id, venezuelan.personalSpaceId!)))[0]).toMatchObject({ countryCode: "VE", currency: "USD" });
 
     // Neither a currency preference nor device timezone/locale changes country.
-    await f.patch({ defaultCurrency: "EUR", locale: "es-ES" });
+    // Venezuela fija las preferencias USD, VES: una moneda ajena se rechaza
+    // entera (también el locale que la acompaña) y no toca el país.
+    const foreign = await f.patch({ defaultCurrency: "EUR", locale: "es-ES" });
+    expect(foreign.status).toBe(409);
+    expect(await foreign.json()).toMatchObject({ error: { code: "CURRENCY_PREFERENCES_CONFLICT" } });
+    expect((await f.patch({ locale: "es-ES" })).status).toBe(200);
     const boot = await f.request("/v1/bootstrap", { method: "POST", body: JSON.stringify({ timezone: "Europe/Madrid" }) });
     expect(boot.status).toBe(200);
     expect(await boot.json()).toMatchObject({ data: { profile: { countryCode: "VE" }, activeFinancialContext: venezuelan.activeFinancialContext } });

@@ -4,6 +4,7 @@ import { errorResponse } from "../lib/http";
 import { databaseErrorResponse, logDatabaseFailure } from "../lib/database-errors";
 import { boundedString, nullableString, parseBody } from "../lib/validation";
 import { normalizeCurrency } from "../lib/currency";
+import { VENEZUELA_PREFERENCE_CURRENCIES, parseCurrencyPreferences } from "../lib/currency-catalog";
 import { normalizeCountryCode } from "../lib/country";
 import { normalizeTimeZone } from "../lib/timezone";
 import { createDb } from "../db/client";
@@ -93,8 +94,12 @@ export function createAccountRoute(deps: Dependencies = defaults) {
   });
 
   route.patch("/me/profile", async (c) => {
-    const input = await parseProfile(c.req.raw);
-    if (!input) return errorResponse(c, "INVALID_REQUEST");
+    const parsed = await parseProfile(c.req.raw);
+    if (!parsed) return errorResponse(c, "INVALID_REQUEST");
+    if ("currencyPreferencesError" in parsed) {
+      return errorResponse(c, "INVALID_CURRENCY_PREFERENCES", undefined, { reason: parsed.currencyPreferencesError });
+    }
+    const input = parsed;
     try {
       const db = deps.createDb(c.env.DATABASE_URL);
       const updated = await deps.updateProfile(
@@ -114,6 +119,11 @@ export function createAccountRoute(deps: Dependencies = defaults) {
         },
       });
     } catch (error) {
+      if (error instanceof service.CurrencyPreferencesError) {
+        return error.code === "VE_CURRENCY_PREFERENCES_REQUIRED"
+          ? errorResponse(c, error.code, undefined, { required: [...VENEZUELA_PREFERENCE_CURRENCIES] })
+          : errorResponse(c, error.code);
+      }
       logDatabaseFailure("account.profile", error);
       return databaseErrorResponse(c, error);
     }
@@ -251,11 +261,9 @@ async function parseBootstrap(request: Request) {
 }
 
 async function parseProfile(request: Request) {
-  const body = await parseBody(request, ["displayName", "locale", "defaultCurrency", "countryCode"]);
+  const body = await parseBody(request, ["displayName", "locale", "defaultCurrency", "countryCode", "currencyPreferences"]);
   if (!body) return null;
-  const input: Partial<
-    Pick<service.Profile, "displayName" | "locale" | "defaultCurrency" | "countryCode">
-  > = {};
+  const input: service.ProfileUpdate = {};
   if (body.displayName !== undefined) {
     if (typeof body.displayName !== "string") return null;
     const displayName = body.displayName.trim();
@@ -275,6 +283,11 @@ async function parseProfile(request: Request) {
     const countryCode = normalizeCountryCode(body.countryCode);
     if (!countryCode) return null;
     input.countryCode = countryCode;
+  }
+  if (body.currencyPreferences !== undefined) {
+    const preferences = parseCurrencyPreferences(body.currencyPreferences);
+    if (!preferences.ok) return { currencyPreferencesError: preferences.reason };
+    input.currencyPreferences = { currencies: preferences.currencies };
   }
   return Object.keys(input).length ? input : null;
 }

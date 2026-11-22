@@ -96,6 +96,15 @@ healthRoute.get("/health/db", async (c) => {
           WHERE table_schema = 'public'
             AND table_name = 'categories'
             AND column_name = 'note'
+        )
+        -- Migración 0039: preferencias de moneda. Sin ella GET /v1/me falla
+        -- (la lectura del perfil selecciona la columna).
+        AND EXISTS (
+          SELECT 1
+          FROM information_schema.columns
+          WHERE table_schema = 'public'
+            AND table_name = 'user_profiles'
+            AND column_name = 'currency_preferences'
         ) AS schema_current
     `);
     const rows = Array.isArray(result) ? result : result.rows;

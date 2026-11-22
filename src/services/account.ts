@@ -2,6 +2,7 @@ import { and, eq, sql } from "drizzle-orm";
 import type { Database } from "../db/client";
 import { financialContexts, spaceMembers, spaces, user, userProfiles } from "../db/schema";
 import { normalizeCountryCode } from "../lib/country";
+import { VENEZUELA_PREFERENCE_CURRENCIES, isVenezuelaPreference } from "../lib/currency-catalog";
 import { claimEmailInvitations } from "./invitations";
 
 export type CurrentUser = {
@@ -11,14 +12,50 @@ export type CurrentUser = {
   image: string | null;
 };
 
+export type CurrencyPreferences = { currencies: string[] };
+
 export type Profile = {
   displayName: string;
   locale: string;
   defaultCurrency: string;
   countryCode: string | null;
+  /** `null` hasta que la persona guarde sus monedas desde la app. */
+  currencyPreferences: CurrencyPreferences | null;
   avatarPath: string | null;
   avatarUpdatedAt: Date | null;
 };
+
+export type ProfileUpdate = Partial<
+  Pick<Profile, "displayName" | "locale" | "defaultCurrency" | "countryCode">
+> & { currencyPreferences?: CurrencyPreferences };
+
+/**
+ * Reglas de negocio de las preferencias de moneda. El router las traduce al
+ * código de error homónimo; los llamadores del servicio reciben la misma
+ * validación que la API.
+ */
+export type CurrencyPreferencesErrorCode =
+  | "VE_CURRENCY_PREFERENCES_REQUIRED"
+  | "CURRENCY_PREFERENCES_MISMATCH"
+  | "CURRENCY_PREFERENCES_CONFLICT"
+  | "PROFILE_CONCURRENT_UPDATE";
+
+export class CurrencyPreferencesError extends Error {
+  constructor(readonly code: CurrencyPreferencesErrorCode) {
+    super(code);
+    this.name = "CurrencyPreferencesError";
+  }
+}
+
+function toCurrencyPreferences(value: unknown): CurrencyPreferences | null {
+  return Array.isArray(value) ? { currencies: value as string[] } : null;
+}
+
+/** Literal `text[]` parametrizado; drizzle expandiría un array JS como lista. */
+function textArray(values: readonly string[] | null) {
+  if (!values) return sql`NULL::text[]`;
+  return sql`ARRAY[${sql.join(values.map((value) => sql`${value}`), sql`, `)}]::text[]`;
+}
 
 export type PersonalSpace = {
   id: string;
@@ -73,6 +110,7 @@ export async function findCurrentAccount(
       locale: userProfiles.locale,
       defaultCurrency: userProfiles.defaultCurrency,
       countryCode: userProfiles.countryCode,
+      currencyPreferences: userProfiles.currencyPreferences,
       avatarPath: userProfiles.avatarPath,
       avatarUpdatedAt: userProfiles.avatarUpdatedAt,
       personalSpaceId: userProfiles.personalSpaceId,
@@ -96,6 +134,7 @@ export async function findCurrentAccount(
           locale: row.locale!,
           defaultCurrency: row.defaultCurrency!,
           countryCode: row.countryCode,
+          currencyPreferences: toCurrencyPreferences(row.currencyPreferences),
           avatarPath: row.avatarPath,
           avatarUpdatedAt: row.avatarUpdatedAt,
         },
@@ -193,6 +232,7 @@ export async function getAccountState(db: Database, userId: string) {
       locale: userProfiles.locale,
       defaultCurrency: userProfiles.defaultCurrency,
       countryCode: userProfiles.countryCode,
+      currencyPreferences: userProfiles.currencyPreferences,
       avatarPath: userProfiles.avatarPath,
       avatarUpdatedAt: userProfiles.avatarUpdatedAt,
       personalSpaceId: userProfiles.personalSpaceId,
@@ -208,6 +248,7 @@ export async function getAccountState(db: Database, userId: string) {
           locale: profile.locale,
           defaultCurrency: profile.defaultCurrency,
           countryCode: profile.countryCode,
+          currencyPreferences: toCurrencyPreferences(profile.currencyPreferences),
           avatarPath: profile.avatarPath,
           avatarUpdatedAt: profile.avatarUpdatedAt,
         }
@@ -227,11 +268,28 @@ export async function findUserCountryCode(db: Database, userId: string): Promise
   return row?.countryCode ?? null;
 }
 
+const PROFILE_UPDATE_ATTEMPTS = 3;
+
+const profileColumns = {
+  displayName: userProfiles.displayName,
+  locale: userProfiles.locale,
+  defaultCurrency: userProfiles.defaultCurrency,
+  countryCode: userProfiles.countryCode,
+  currencyPreferences: userProfiles.currencyPreferences,
+  avatarPath: userProfiles.avatarPath,
+  avatarUpdatedAt: userProfiles.avatarUpdatedAt,
+};
+
 export async function updateProfile(
   db: Database,
   userId: string,
-  input: Partial<Pick<Profile, "displayName" | "locale" | "defaultCurrency" | "countryCode">>,
+  input: ProfileUpdate,
 ): Promise<(Profile & { leftSharedSpaceIds?: string[] }) | null> {
+  const requested = input.currencyPreferences?.currencies ?? null;
+  if (requested && input.defaultCurrency !== undefined && input.defaultCurrency !== requested[0]) {
+    throw new CurrencyPreferencesError("CURRENCY_PREFERENCES_MISMATCH");
+  }
+
   // El país activa un libro personal independiente. Los libros anteriores no
   // se modifican: al volver al país se recupera el mismo espacio personal.
   // La consulta y el UPDATE viven en una única sentencia: si la condición deja
@@ -239,10 +297,25 @@ export async function updateProfile(
   if (input.countryCode !== undefined) {
     const countryCode = normalizeCountryCode(input.countryCode);
     if (!countryCode) throw new Error("INVALID_REQUEST");
+    if (countryCode === "VE" && requested && !isVenezuelaPreference(requested)) {
+      throw new CurrencyPreferencesError("VE_CURRENCY_PREFERENCES_REQUIRED");
+    }
     const canonicalCurrency = canonicalCurrencyForCountry(
       countryCode,
-      input.defaultCurrency,
+      requested?.[0] ?? input.defaultCurrency,
     );
+    // Preferencias resultantes, evaluadas sobre la fila anterior dentro del
+    // mismo UPDATE:
+    // - Venezuela fija USD, VES.
+    // - Si el PATCH trae preferencias, se guardan tal cual.
+    // - Al salir de Venezuela se descartan USD, VES: eran impuestas por el
+    //   país, no elegidas, y la app aplicará la moneda inicial del nuevo país.
+    // - En cualquier otro cambio de país se conservan las existentes.
+    const preferences = countryCode === "VE"
+      ? textArray(VENEZUELA_PREFERENCE_CURRENCIES)
+      : requested
+        ? textArray(requested)
+        : sql`(CASE WHEN country_code = 'VE' THEN NULL::text[] ELSE currency_preferences END)`;
     const spaceId = crypto.randomUUID();
     const contextId = crypto.randomUUID();
     const result = await db.execute(sql`
@@ -273,12 +346,15 @@ export async function updateProfile(
         UPDATE user_profiles SET
           display_name=COALESCE(${input.displayName ?? null}, display_name),
           locale=COALESCE(${input.locale ?? null}, locale),
-          default_currency=(SELECT canonical_currency FROM activated_context),
+          -- Con preferencias, la moneda predeterminada es siempre la primera;
+          -- sin ellas, la canónica del contexto, como hasta ahora.
+          default_currency=COALESCE((${preferences})[1], (SELECT canonical_currency FROM activated_context)),
+          currency_preferences=${preferences},
           country_code=${countryCode},
           personal_space_id=(SELECT personal_space_id FROM activated_context),
           active_financial_context_id=(SELECT id FROM activated_context), updated_at=now()
         WHERE user_id=${userId}
-        RETURNING display_name, locale, default_currency, country_code, avatar_path, avatar_updated_at
+        RETURNING display_name, locale, default_currency, country_code, currency_preferences, avatar_path, avatar_updated_at
       )
       -- El snapshot de esta sentencia conserva las membresías anteriores.
       -- El trigger user_profiles_country_memberships materializa la salida
@@ -298,27 +374,105 @@ export async function updateProfile(
         .set({ name: input.displayName, updatedAt: new Date() })
         .where(eq(user.id, userId));
     }
-    return row ? { displayName: row.display_name as string, locale: row.locale as string, defaultCurrency: row.default_currency as string, countryCode: row.country_code as string | null, avatarPath: row.avatar_path as string | null, avatarUpdatedAt: row.avatar_updated_at as Date | null, leftSharedSpaceIds: row.left_shared_space_ids as string[] } : null;
+    return row ? {
+      displayName: row.display_name as string,
+      locale: row.locale as string,
+      defaultCurrency: row.default_currency as string,
+      countryCode: row.country_code as string | null,
+      currencyPreferences: toCurrencyPreferences(row.currency_preferences),
+      avatarPath: row.avatar_path as string | null,
+      avatarUpdatedAt: row.avatar_updated_at as Date | null,
+      leftSharedSpaceIds: row.left_shared_space_ids as string[],
+    } : null;
   }
-  const [profile] = await db
-    .update(userProfiles)
-    .set({ ...input, updatedAt: new Date() })
-    .where(eq(userProfiles.userId, userId))
-    .returning({
-      displayName: userProfiles.displayName,
-      locale: userProfiles.locale,
-      defaultCurrency: userProfiles.defaultCurrency,
-      countryCode: userProfiles.countryCode,
-      avatarPath: userProfiles.avatarPath,
-      avatarUpdatedAt: userProfiles.avatarUpdatedAt,
-    });
+
+  const { currencyPreferences: _requested, defaultCurrency, ...plain } = input;
+  let profile: StoredProfile | null = null;
+
+  if (requested || defaultCurrency !== undefined) {
+    // Las reglas dependen del país y de la lista guardadas. Sin transacciones
+    // interactivas (Neon HTTP), se lee la fila y el UPDATE exige que siga
+    // igual; si otro dispositivo la cambió entre medias, se recalcula.
+    for (let attempt = 0; attempt < PROFILE_UPDATE_ATTEMPTS && !profile; attempt += 1) {
+      const current = await selectProfile(db, userId);
+      if (!current) return null;
+      const stored = current.currencyPreferences;
+      const next = planCurrencyUpdate(current.countryCode, stored, requested, defaultCurrency);
+      const [updated] = await db
+        .update(userProfiles)
+        .set({ ...plain, ...next, updatedAt: new Date() })
+        .where(and(
+          eq(userProfiles.userId, userId),
+          sql`${userProfiles.countryCode} IS NOT DISTINCT FROM ${current.countryCode}::text`,
+          sql`${userProfiles.currencyPreferences} IS NOT DISTINCT FROM ${textArray(stored)}`,
+        ))
+        .returning(profileColumns);
+      profile = updated ?? null;
+    }
+    if (!profile) throw new CurrencyPreferencesError("PROFILE_CONCURRENT_UPDATE");
+  } else {
+    // Nombre o idioma: la sentencia no toca ninguna columna de moneda.
+    const [updated] = await db
+      .update(userProfiles)
+      .set({ ...plain, updatedAt: new Date() })
+      .where(eq(userProfiles.userId, userId))
+      .returning(profileColumns);
+    profile = updated ?? null;
+  }
+
   if (profile && input.displayName) {
     await db
       .update(user)
       .set({ name: input.displayName, updatedAt: new Date() })
       .where(eq(user.id, userId));
   }
-  return profile ?? null;
+  return profile
+    ? { ...profile, currencyPreferences: toCurrencyPreferences(profile.currencyPreferences) }
+    : null;
+}
+
+type StoredProfile = Omit<Profile, "currencyPreferences"> & { currencyPreferences: string[] | null };
+
+async function selectProfile(db: Database, userId: string): Promise<StoredProfile | null> {
+  const [row] = await db
+    .select(profileColumns)
+    .from(userProfiles)
+    .where(eq(userProfiles.userId, userId));
+  return row ?? null;
+}
+
+/**
+ * Columnas de moneda a escribir, sin país en el PATCH.
+ *
+ * - `currencyPreferences` sustituye la lista completa y fija
+ *   `defaultCurrency = currencies[0]`.
+ * - `defaultCurrency` sola (clientes anteriores): sin lista guardada se
+ *   comporta como siempre; con lista, solo puede elegir una moneda ya activa,
+ *   que pasa al primer puesto. Una moneda fuera de la lista se rechaza en vez
+ *   de inventar una preferencia o dejar ambos campos en desacuerdo.
+ */
+function planCurrencyUpdate(
+  countryCode: string | null,
+  stored: string[] | null,
+  requested: string[] | null,
+  defaultCurrency: string | undefined,
+): { defaultCurrency?: string; currencyPreferences?: string[] } {
+  if (requested) {
+    if (countryCode === "VE" && !isVenezuelaPreference(requested)) {
+      throw new CurrencyPreferencesError("VE_CURRENCY_PREFERENCES_REQUIRED");
+    }
+    return { currencyPreferences: requested, defaultCurrency: requested[0] };
+  }
+  if (defaultCurrency === undefined) return {};
+  if (!stored || stored[0] === defaultCurrency) return { defaultCurrency };
+  if (!stored.includes(defaultCurrency)) {
+    throw new CurrencyPreferencesError("CURRENCY_PREFERENCES_CONFLICT");
+  }
+  if (countryCode === "VE") throw new CurrencyPreferencesError("VE_CURRENCY_PREFERENCES_REQUIRED");
+  return {
+    defaultCurrency,
+    currencyPreferences: [defaultCurrency, ...stored.filter((code) => code !== defaultCurrency)],
+  };
 }
 
 export async function findActiveFinancialContext(
@@ -351,12 +505,13 @@ async function findProfile(db: Database, userId: string): Promise<Profile | null
       locale: userProfiles.locale,
       defaultCurrency: userProfiles.defaultCurrency,
       countryCode: userProfiles.countryCode,
+      currencyPreferences: userProfiles.currencyPreferences,
       avatarPath: userProfiles.avatarPath,
       avatarUpdatedAt: userProfiles.avatarUpdatedAt,
     })
     .from(userProfiles)
     .where(eq(userProfiles.userId, userId));
-  return profile ?? null;
+  return profile ? { ...profile, currencyPreferences: toCurrencyPreferences(profile.currencyPreferences) } : null;
 }
 
 async function findPersonalSpace(

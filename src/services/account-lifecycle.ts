@@ -36,6 +36,7 @@ export type AccountExport = Snapshot & {
     locale: string | null;
     defaultCurrency: string | null;
     countryCode: string | null;
+    currencyPreferences: string[] | null;
     avatarPath: string | null;
     createdAt: Date | null;
   } | null;
@@ -60,6 +61,7 @@ export async function exportAccount(db: Database, userId: string): Promise<Accou
         locale: userProfiles.locale,
         defaultCurrency: userProfiles.defaultCurrency,
         countryCode: userProfiles.countryCode,
+        currencyPreferences: userProfiles.currencyPreferences,
         avatarPath: userProfiles.avatarPath,
         createdAt: userProfiles.createdAt,
       })

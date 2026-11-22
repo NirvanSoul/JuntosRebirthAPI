@@ -122,6 +122,14 @@ base de datos (pueden llevar valores de filas o credenciales): `logFailure`
 (`src/lib/log.ts`) registra operación, nombre, SQLSTATE, tabla/restricción y
 correlación (`requestId`).
 
+## Preferencias de moneda
+
+`GET /v1/me` devuelve `profile.currencyPreferences` (`{ currencies }` o
+`null`) y `PATCH /v1/me/profile` la acepta: lista ordenada de 1 a 3 monedas
+del catálogo de la app, cuya primera es siempre `defaultCurrency`. Venezuela
+fija `["USD","VES"]`. Contrato completo, errores y ejemplos en
+`CURRENCY_PREFERENCES_2026-11-22.md`.
+
 ## Cambio de país y espacios compartidos
 
 `PATCH /v1/me/profile` con `countryCode` cambia el contexto personal y da de
