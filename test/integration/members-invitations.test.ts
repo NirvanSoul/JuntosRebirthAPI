@@ -463,8 +463,21 @@ describe("invitations against PostgreSQL", () => {
 });
 
 describe("member management CTEs against PostgreSQL", () => {
-  it("never lets the last owner demote, remove or leave", async () => {
-    const { owner, space, memberIdOf } = await spaceWithPartner("last-owner");
+  it("keeps the ownership transfer requirement for other spaces", async () => {
+    const owner = await person("other-last-owner");
+    const space = await createSpaceWithOwner(db, owner.userId, {
+      name: "Otro",
+      type: "other",
+      currency: "EUR",
+      timezone: "Europe/Madrid",
+    });
+
+    expect(await leaveSpace(db, { spaceId: space.id, userId: owner.userId })).toBe(false);
+    expect(await db.select().from(spaces).where(eq(spaces.id, space.id))).toHaveLength(1);
+  });
+
+  it("never lets the last owner demote or remove themselves, but lets them leave the couple space", async () => {
+    const { owner, partner, space, memberIdOf } = await spaceWithPartner("last-owner");
 
     expect(
       await setMemberRole(db, {
@@ -481,8 +494,11 @@ describe("member management CTEs against PostgreSQL", () => {
         memberId: memberIdOf(owner.userId),
       }),
     ).toBe(false);
-    // Sin transferir la propiedad, el espacio se quedaría huérfano.
-    expect(await leaveSpace(db, { spaceId: space.id, userId: owner.userId })).toBe(false);
+    expect(await leaveSpace(db, { spaceId: space.id, userId: owner.userId })).toBe(true);
+    expect((await listMembers(db, space.id)).map((member) => [member.userId, member.role]))
+      .toEqual([[partner.userId, "owner"]]);
+    expect(await leaveSpace(db, { spaceId: space.id, userId: partner.userId })).toBe(true);
+    expect(await db.select().from(spaces).where(eq(spaces.id, space.id))).toHaveLength(0);
   });
 
   it("stops a member from promoting themselves or removing the owner", async () => {
@@ -506,7 +522,7 @@ describe("member management CTEs against PostgreSQL", () => {
   });
 
   it("lets a member leave, and frees the couple slot for a new space", async () => {
-    const { partner, space } = await spaceWithPartner("member-leaves");
+    const { owner, partner, space } = await spaceWithPartner("member-leaves");
 
     expect(await leaveSpace(db, { spaceId: space.id, userId: partner.userId })).toBe(true);
 
@@ -516,6 +532,9 @@ describe("member management CTEs against PostgreSQL", () => {
       .where(and(eq(spaceMembers.spaceId, space.id), eq(spaceMembers.userId, partner.userId)));
     expect(remaining[0]?.status).toBe("left");
     expect(await listMembers(db, space.id)).toHaveLength(1);
+    expect(await leaveSpace(db, { spaceId: space.id, userId: owner.userId })).toBe(true);
+    expect(await db.select().from(spaces).where(eq(spaces.id, space.id))).toHaveLength(0);
+    expect(await leaveSpace(db, { spaceId: space.id, userId: owner.userId })).toBe(false);
   });
 
   it("lets the owner transfer ownership and then step down", async () => {
@@ -549,14 +568,14 @@ describe("member management under concurrency", () => {
     return setup;
   }
 
-  it("never leaves a space without an owner when both owners leave at once", async () => {
+  it("deletes the couple space when both owners leave at once", async () => {
     for (let round = 0; round < 8; round += 1) {
       const { owner, partner, space } = await twoOwners(`race-leave-${round}`);
-      await Promise.all([
+      expect(await Promise.all([
         leaveSpace(db, { spaceId: space.id, userId: owner.userId }),
         leaveSpace(db, { spaceId: space.id, userId: partner.userId }),
-      ]);
-      expect(await activeOwners(space.id)).toBe(1);
+      ])).toEqual([true, true]);
+      expect(await db.select().from(spaces).where(eq(spaces.id, space.id))).toHaveLength(0);
     }
   });
 
